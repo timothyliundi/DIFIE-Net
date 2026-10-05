@@ -5,7 +5,9 @@ from os import path as osp
 from basicsr.utils import get_root_logger, scandir
 from basicsr.utils.registry import MODEL_REGISTRY
 
-__all__ = ['build_model']
+from .llie_model import LLIEModel
+
+__all__ = ['build_model', 'LLIEModel']
 
 # automatically scan and import model modules for registry
 # scan all the files under the 'models' folder and collect files ending with '_model.py'
