@@ -75,7 +75,7 @@ train:
   color_opt:
     type: ColorCosineLoss
     loss_weight: 0.1
-    reduction: mean
+    # reduction: mean
 
   fft_opt:
     type: FFTLoss
