@@ -27,7 +27,7 @@ class SimpleGate(nn.Module):
 class DualInversionBlockLite(nn.Module):
     def __init__(self, channels):
         super().__init__()
-        # Direct branch (7x7 DW-Conv -> 1x1 expand -> Gate -> 1x1 contract)
+        # Direct branch: 7x7 DW-Conv -> 1x1 expand -> Gate -> 1x1 contract
         self.dir_spatial = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels)
         self.dir_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1)
         self.dir_gate = SimpleGate()
@@ -39,7 +39,7 @@ class DualInversionBlockLite(nn.Module):
         self.inv_gate = SimpleGate()
         self.inv_proj2 = nn.Conv2d(channels, channels, kernel_size=1)
 
-        # Lightweight cross-branch gating
+        # Bilateral cross-domain modulation
         self.cross_gate = nn.Sequential(
             nn.AdaptiveAvgPool2d((1, 1)),
             nn.Conv2d(channels * 2, channels, kernel_size=1),
@@ -61,8 +61,13 @@ class DualInversionBlockLite(nn.Module):
 
 @ARCH_REGISTRY.register()
 class DIFIENet(nn.Module):
-    """DIFIE-Net Lite: Sub-40K Parameters, Sub-1.5 GFLOPs."""
-    def __init__(self, in_channels=3, out_channels=3, base_channels=20, num_blocks=3):
+    """
+    DIFIE-Net (Scaled):
+    - Dual Inversion Domain (I and 1 - I)
+    - Hybrid Retinex-Residual (I * A + Delta)
+    - Multi-scale Stem Skip Connections (Adjustment B)
+    """
+    def __init__(self, in_channels=3, out_channels=3, base_channels=26, num_blocks=3):
         super().__init__()
         self.stem_dir = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1)
         self.stem_inv = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1)
@@ -71,18 +76,17 @@ class DIFIENet(nn.Module):
             DualInversionBlockLite(base_channels) for _ in range(num_blocks)
         ])
 
-        # Dual Lightweight Reconstruction Heads using DW-SepConvs
-        # Illumination Map Head (A)
+        # Dual Lightweight Reconstruction Heads with Stem Skip Projection (Adjustment B)
+        # Deep features (2*C) + Shallow stem skips (2*C) = 4*C input
         self.illum_head = nn.Sequential(
-            DepthwiseSeparableConv(base_channels * 2, base_channels, kernel_size=3, padding=1),
+            DepthwiseSeparableConv(base_channels * 4, base_channels, kernel_size=3, padding=1),
             nn.LeakyReLU(0.1, inplace=True),
             nn.Conv2d(base_channels, out_channels, kernel_size=1),
             nn.Sigmoid()
         )
 
-        # Residual Head (Delta)
         self.residual_head = nn.Sequential(
-            DepthwiseSeparableConv(base_channels * 2, base_channels, kernel_size=3, padding=1),
+            DepthwiseSeparableConv(base_channels * 4, base_channels, kernel_size=3, padding=1),
             nn.LeakyReLU(0.1, inplace=True),
             nn.Conv2d(base_channels, out_channels, kernel_size=1),
             nn.Tanh()
@@ -93,14 +97,19 @@ class DIFIENet(nn.Module):
     def forward(self, x):
         x_inv = 1.0 - x
 
-        f_dir = self.stem_dir(x)
-        f_inv = self.stem_inv(x_inv)
+        # 1. Shallow stems
+        f_dir_0 = self.stem_dir(x)
+        f_inv_0 = self.stem_inv(x_inv)
 
+        # 2. Deep dual-domain processing
+        f_dir, f_inv = f_dir_0, f_inv_0
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
 
-        f_fused = torch.cat([f_dir, f_inv], dim=1)
+        # 3. Concatenate Deep Features + Shallow Stem Skips (Adjustment B)
+        f_fused = torch.cat([f_dir, f_inv, f_dir_0, f_inv_0], dim=1)
 
+        # 4. Multiplicative Illumination Map (A) & Additive Residual (Delta)
         illum_map = self.illum_head(f_fused) * self.max_gain + 1.0
         residual = self.residual_head(f_fused) * 0.5
 
