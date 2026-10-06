@@ -73,3 +73,21 @@ class ColorCosineLoss(nn.Module):
         cos_sim = dot_product / (norm_pred * norm_target + self.eps)
         loss = 1.0 - cos_sim
         return self.loss_weight * torch.mean(loss)
+
+@LOSS_REGISTRY.register()
+class FFTLoss(nn.Module):
+    """Frequency-domain L1 Loss to capture fine structural edges."""
+    def __init__(self, loss_weight=0.1, reduction='mean'):
+        super().__init__()
+        self.loss_weight = loss_weight
+        self.reduction = reduction
+
+    def forward(self, pred, target):
+        pred_fft = torch.fft.rfft2(pred, norm='backward')
+        target_fft = torch.fft.rfft2(target, norm='backward')
+        
+        pred_mag = torch.abs(pred_fft)
+        target_mag = torch.abs(target_fft)
+
+        loss = F.l1_loss(pred_mag, target_mag, reduction=self.reduction)
+        return self.loss_weight * loss
