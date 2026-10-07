@@ -5,7 +5,7 @@ import torch
 from basicsr.archs.difie_arch import DIFIENet
 from thop import clever_format, profile
 
-model = DIFIENet(in_channels=4, out_channels=3, base_channels=26, num_blocks=3)
+model = DIFIENet()
 model.eval()
 
 total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
