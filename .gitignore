@@ -17,3 +17,5 @@ dist/
 data/LOLv1
 data/LOLv2
 experiments
+results
+tb_logger
