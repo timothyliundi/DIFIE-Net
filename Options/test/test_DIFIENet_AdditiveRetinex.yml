@@ -1,0 +1,47 @@
+name: Test_DIFIENet_AdditiveRetinex
+model_type: LLIEModel
+scale: 1
+num_gpu: 1
+manual_seed: 42
+
+datasets:
+  test:
+    name: LOLv1_Test
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv1/Test/target
+    dataroot_lq: data/LOLv1/Test/input
+    io_backend:
+      type: disk
+
+network_g:
+  type: DIFIENet
+  in_channels: 4
+  out_channels: 3
+  base_channels: 26
+  num_blocks: 3
+
+path:
+  pretrain_network_g: experiments/DIFIENet_AdditiveRetinex_c26_b3_LOLv1/models/net_g_50000.pth
+  strict_load_g: true
+
+val:
+  save_img: true
+  suffix: ~
+
+  metrics:
+    psnr_rgb:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: false
+    ssim_rgb:
+      type: calculate_ssim
+      crop_border: 0
+      test_y_channel: false
+    psnr_y:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: true
+    ssim_y:
+      type: calculate_ssim
+      crop_border: 0
+      test_y_channel: true
