@@ -8,8 +8,8 @@ from basicsr.utils.registry import ARCH_REGISTRY
 
 from .dbir_arch import DBIRNet
 from .difie_arch import DIFIENet
-
-__all__ = ['build_network', 'DBIRNet', 'DIFIENet']
+from .dualpath_ycbcr_arch import DualPathYCbCrNet
+__all__ = ['build_network', 'DBIRNet', 'DIFIENet', 'DualPathYCbCrNet']
 
 # automatically scan and import arch modules for registry
 # scan all the files under the 'archs' folder and collect files ending with '_arch.py'
