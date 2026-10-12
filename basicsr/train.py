@@ -14,6 +14,7 @@ from basicsr.utils import (AvgTimer, MessageLogger, check_resume, get_env_info, 
 from basicsr.utils.options import copy_opt_file, dict2str, parse_options
 import os
 import sys
+import glob
 
 # Ensure repository root is on the Python path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -155,6 +156,9 @@ def train_pipeline(root_path):
     data_timer, iter_timer = AvgTimer(), AvgTimer()
     start_time = time.time()
 
+    # Tracker for best metric saving directly in experiments_root (outside models/)
+    best_psnr_tracker = {'val': float('-inf'), 'iter': -1}
+
     for epoch in range(start_epoch, total_epochs + 1):
         train_sampler.set_epoch(epoch)
         prefetcher.reset()
@@ -196,6 +200,37 @@ def train_pipeline(root_path):
                 for val_loader in val_loaders:
                     model.validation(val_loader, current_iter, tb_logger, opt['val']['save_img'])
 
+                # --- Save best_psnr_*.pth outside models/ (Multinex style) ---
+                if hasattr(model, 'best_metric'):
+                    current_psnr = None
+                    # Search through standard metric names (psnr, psnr_rgb, psnr_y)
+                    for k in ['psnr', 'psnr_rgb', 'psnr_y']:
+                        if k in model.best_metric:
+                            current_psnr = model.best_metric[k]['val']
+                            break
+
+                    if current_psnr is not None and current_psnr > best_psnr_tracker['val']:
+                        best_psnr_tracker['val'] = current_psnr
+                        best_psnr_tracker['iter'] = current_iter
+
+                        # Clean up older best checkpoints outside models/
+                        old_bests = glob.glob(osp.join(opt['path']['experiments_root'], 'best_psnr_*.pth'))
+                        for old in old_bests:
+                            try:
+                                os.remove(old)
+                            except OSError:
+                                pass
+
+                        # Save updated best checkpoint
+                        best_save_path = osp.join(
+                            opt['path']['experiments_root'],
+                            f"best_psnr_{current_psnr:.2f}_{current_iter}.pth"
+                        )
+                        net_g = model.net_g.module if hasattr(model.net_g, 'module') else model.net_g
+                        torch.save(net_g.state_dict(), best_save_path)
+                        logger.info(f"Saved new best model: {best_save_path}")
+                # -------------------------------------------------------------
+
             data_timer.start()
             iter_timer.start()
             train_data = prefetcher.next()
@@ -210,6 +245,18 @@ def train_pipeline(root_path):
     if opt.get('val') is not None:
         for val_loader in val_loaders:
             model.validation(val_loader, current_iter, tb_logger, opt['val']['save_img'])
+        if hasattr(model, 'best_metric'):
+            for k in ['psnr', 'psnr_rgb', 'psnr_y']:
+                if k in model.best_metric and model.best_metric[k]['val'] > best_psnr_tracker['val']:
+                    current_psnr = model.best_metric[k]['val']
+                    best_save_path = osp.join(
+                        opt['path']['experiments_root'],
+                        f"best_psnr_{current_psnr:.2f}_{current_iter}.pth"
+                    )
+                    net_g = model.net_g.module if hasattr(model.net_g, 'module') else model.net_g
+                    torch.save(net_g.state_dict(), best_save_path)
+                    logger.info(f"Saved final best model: {best_save_path}")
+                    break
     if tb_logger:
         tb_logger.close()
 
