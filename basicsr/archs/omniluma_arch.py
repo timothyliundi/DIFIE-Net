@@ -4,8 +4,45 @@ import torch.nn.functional as F
 from basicsr.utils.registry import ARCH_REGISTRY
 
 
+class LayerNormChannel(nn.Module):
+    """
+    Channel-wise Layer Normalization for 4D Image Tensors [B, C, H, W].
+    Operates without batch dependency to preserve absolute low-light illumination.
+    """
+    def __init__(self, channels: int, eps: float = 1e-6):
+        super().__init__()
+        self.gamma = nn.Parameter(torch.ones(1, channels, 1, 1))
+        self.beta = nn.Parameter(torch.zeros(1, channels, 1, 1))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean = x.mean(dim=1, keepdim=True)
+        var = (x - mean).pow(2).mean(dim=1, keepdim=True)
+        x_norm = (x - mean) / torch.sqrt(var + self.eps)
+        return self.gamma * x_norm + self.beta
+
+
+class SEBlock(nn.Module):
+    """
+    Squeeze-and-Excitation Channel Attention (adapted from Multinex MSEFBlock).
+    Uses a 16:1 parameter reduction ratio with ReLU and Tanh gating.
+    """
+    def __init__(self, channels: int, reduction_ratio: int = 16):
+        super().__init__()
+        hidden_dim = max(4, channels // reduction_ratio)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.fc1 = nn.Conv2d(channels, hidden_dim, kernel_size=1, bias=True)
+        self.fc2 = nn.Conv2d(hidden_dim, channels, kernel_size=1, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.pool(x)
+        w = F.relu(self.fc1(w), inplace=True)
+        w = torch.tanh(self.fc2(w))
+        return x * w
+
+
 class DepthwiseSeparableConv(nn.Module):
-    def __init__(self, in_channels, out_channels, kernel_size=7, padding=3):
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 7, padding: int = 3):
         super().__init__()
         self.dw = nn.Conv2d(
             in_channels, in_channels, kernel_size=kernel_size,
@@ -13,49 +50,63 @@ class DepthwiseSeparableConv(nn.Module):
         )
         self.pw = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=True)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.pw(self.dw(x))
 
 
 class SimpleGate(nn.Module):
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x1, x2 = x.chunk(2, dim=1)
         return x1 * x2
 
 
-class BilateralDualBlock(nn.Module):
+class BilateralDualBlockMSEF(nn.Module):
     """
-    Bilateral Cross-Modulation Block:
-    Processes the Direct RGB representation and the Inverted-Luma (1-Y, Cb, Cr)
-    representation with simple gates and mutual attention.
+    Enhanced Bilateral Cross-Modulation Block with Multinex-style MSEF gating:
+    - LayerNormChannel normalizes channel variance per pixel without cross-batch pollution.
+    - Squeeze-and-Excitation (SEBlock) dynamically suppresses noise channels.
+    - Large-kernel 7x7 Depthwise Spatial Conv + SimpleGate captures ambient lighting.
+    - Bilateral Mutual Attention exchanges tone context between direct and inverted paths.
     """
-    def __init__(self, channels):
+    def __init__(self, channels: int, reduction_ratio: int = 16):
         super().__init__()
-        # Direct RGB branch
-        self.dir_spatial = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels)
-        self.dir_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1)
+        # Direct RGB branch components
+        self.dir_norm = LayerNormChannel(channels)
+        self.dir_spatial = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
+        self.dir_se = SEBlock(channels, reduction_ratio=reduction_ratio)
+        self.dir_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
         self.dir_gate = SimpleGate()
-        self.dir_proj2 = nn.Conv2d(channels, channels, kernel_size=1)
+        self.dir_proj2 = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
 
-        # Inverted Luma branch
-        self.inv_spatial = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels)
-        self.inv_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1)
+        # Inverted Luma (1-Y) branch components
+        self.inv_norm = LayerNormChannel(channels)
+        self.inv_spatial = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
+        self.inv_se = SEBlock(channels, reduction_ratio=reduction_ratio)
+        self.inv_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
         self.inv_gate = SimpleGate()
-        self.inv_proj2 = nn.Conv2d(channels, channels, kernel_size=1)
+        self.inv_proj2 = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
 
-        # Mutual Cross-Modulation Gate
+        # Bilateral Cross-Domain Modulation Gate
         self.cross_gate = nn.Sequential(
             nn.AdaptiveAvgPool2d((1, 1)),
-            nn.Conv2d(channels * 2, channels, kernel_size=1),
+            nn.Conv2d(channels * 2, channels, kernel_size=1, bias=True),
             nn.GELU(),
-            nn.Conv2d(channels, channels * 2, kernel_size=1),
+            nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True),
             nn.Sigmoid()
         )
 
-    def forward(self, f_dir, f_inv):
-        d_feat = self.dir_proj2(self.dir_gate(self.dir_proj1(self.dir_spatial(f_dir)))) + f_dir
-        i_feat = self.inv_proj2(self.inv_gate(self.inv_proj1(self.inv_spatial(f_inv)))) + f_inv
+    def forward(self, f_dir: torch.Tensor, f_inv: torch.Tensor):
+        # Direct Branch: LayerNorm -> DW Conv * SE Attention -> Gated 1x1 MLP -> Skip
+        d_norm = self.dir_norm(f_dir)
+        d_fused = self.dir_spatial(d_norm) * self.dir_se(d_norm)
+        d_feat = self.dir_proj2(self.dir_gate(self.dir_proj1(d_fused))) + f_dir
 
+        # Inverted Branch: LayerNorm -> DW Conv * SE Attention -> Gated 1x1 MLP -> Skip
+        i_norm = self.inv_norm(f_inv)
+        i_fused = self.inv_spatial(i_norm) * self.inv_se(i_norm)
+        i_feat = self.inv_proj2(self.inv_gate(self.inv_proj1(i_fused))) + f_inv
+
+        # Cross-Domain Bilateral Gating
         gates = self.cross_gate(torch.cat([d_feat, i_feat], dim=1))
         g_dir, g_inv = gates.chunk(2, dim=1)
 
@@ -65,7 +116,7 @@ class BilateralDualBlock(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet (Unified SOTA Candidate):
+    OmniLumaNet v2 (Enhanced with Multinex MSEF & LayerNormChannel):
     - Path A (Direct Domain, 7 channels):
         * 3-ch Color: [R, G, B]
         * 1-ch Grayscale: [Y]
@@ -74,21 +125,23 @@ class OmniLumaNet(nn.Module):
         * 3-ch Color: [1-Y, Cb, Cr]
         * 1-ch Grayscale: [1-Y]
         * 3-ch Chroma: [1-r_norm, 1-g_norm, 1-sat]
-    - Decoupled Additive Retinex Delta: I + Delta_L * Delta_R
+    - BilateralDualBlockMSEF with per-channel LayerNorm and SE gating.
+    - Global Dynamic Context Modulation (GTC).
+    - Decoupled Additive Retinex Delta: I + Delta_L * Delta_R.
     """
-    def __init__(self, in_channels=7, out_channels=3, base_channels=26, num_blocks=3):
+    def __init__(self, in_channels: int = 7, out_channels: int = 3, base_channels: int = 26, num_blocks: int = 3):
         super().__init__()
         self.in_channels = in_channels
         self.base_channels = base_channels
 
-        self.stem_dir = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1)
-        self.stem_inv = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1)
+        self.stem_dir = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1, bias=True)
+        self.stem_inv = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1, bias=True)
 
         self.blocks = nn.ModuleList([
-            BilateralDualBlock(base_channels) for _ in range(num_blocks)
+            BilateralDualBlockMSEF(base_channels, reduction_ratio=16) for _ in range(num_blocks)
         ])
 
-        # Global Tone Context Module
+        # Global Tone Context Module (Dynamic gamma re-scaling)
         self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
         self.global_mlp = nn.Sequential(
             nn.Linear(base_channels * 4, base_channels),
@@ -102,7 +155,7 @@ class OmniLumaNet(nn.Module):
         self.luma_head = nn.Sequential(
             DepthwiseSeparableConv(base_channels * 4, base_channels, kernel_size=3, padding=1),
             nn.LeakyReLU(0.1, inplace=True),
-            nn.Conv2d(base_channels, 1, kernel_size=1),
+            nn.Conv2d(base_channels, 1, kernel_size=1, bias=True),
             nn.Sigmoid()
         )
 
@@ -110,18 +163,18 @@ class OmniLumaNet(nn.Module):
         self.chroma_head = nn.Sequential(
             DepthwiseSeparableConv(base_channels * 4, base_channels, kernel_size=3, padding=1),
             nn.LeakyReLU(0.1, inplace=True),
-            nn.Conv2d(base_channels, out_channels, kernel_size=1),
+            nn.Conv2d(base_channels, out_channels, kernel_size=1, bias=True),
             nn.Tanh()
         )
 
-    def extract_priors(self, x):
+    def extract_priors(self, x: torch.Tensor):
         eps = 1e-6
         r = x[:, 0:1, :, :]
         g = x[:, 1:2, :, :]
         b = x[:, 2:3, :, :]
 
         # -------------------------------------------------------------
-        # 1. Luminance (1-ch Grayscale) & Chrominance (BT.601)
+        # 1. Luminance (1-ch Grayscale) & Chrominance (ITU-R BT.601)
         # -------------------------------------------------------------
         y  =  0.2990 * r + 0.5870 * g + 0.1140 * b
         cb = -0.1687 * r - 0.3313 * g + 0.5000 * b + 0.5
@@ -162,23 +215,23 @@ class OmniLumaNet(nn.Module):
 
         return priors_dir, priors_inv
 
-    def forward(self, x):
-        # 1. Feature extraction
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # 1. Analytical Prior Extraction
         p_dir, p_inv = self.extract_priors(x)
 
-        # 2. Dual stem projections
+        # 2. Dual Stem Projections
         f_dir_0 = self.stem_dir(p_dir)
         f_inv_0 = self.stem_inv(p_inv)
 
-        # 3. Bilateral dual inversion blocks
+        # 3. Bilateral Dual Inversion Blocks with LayerNorm + SE
         f_dir, f_inv = f_dir_0, f_inv_0
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
 
-        # 4. Multi-scale stem skip concatenation (26 * 4 = 104 channels)
+        # 4. Multi-scale Stem Skip Concatenation (26 * 4 = 104 channels)
         f_fused = torch.cat([f_dir, f_inv, f_dir_0, f_inv_0], dim=1)
 
-        # 5. Global context scaling
+        # 5. Global Tone Context Scaling
         b, c, _, _ = f_fused.shape
         gamma = self.global_pool(f_fused).view(b, c)
         gamma = self.global_mlp(gamma).view(b, c, 1, 1)

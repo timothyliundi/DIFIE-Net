@@ -1,0 +1,105 @@
+name: OmniLumaNet_c26_b3_LOLv2_Real
+model_type: LLIEModel
+scale: 1
+num_gpu: 1
+manual_seed: 42
+
+# Dataset settings
+datasets:
+  train:
+    name: LOLv2_Real_Train
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv2/Real_captured/Train/Normal
+    dataroot_lq: data/LOLv2/Real_captured/Train/Low
+    io_backend:
+      type: disk
+
+    gt_size: 256
+    use_hflip: true
+    use_rot: true
+
+    use_shuffle: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 8
+    dataset_enlarge_ratio: 1
+
+  val:
+    name: LOLv2_Real_Test
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv2/Real_captured/Test/Normal
+    dataroot_lq: data/LOLv2/Real_captured/Test/Low
+    io_backend:
+      type: disk
+
+# Unified Architecture
+network_g:
+  type: OmniLumaNet
+  in_channels: 7
+  out_channels: 3
+  base_channels: 26
+  num_blocks: 3
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+# Training settings
+train:
+  optim_g:
+    type: Adam
+    lr: !!float 2e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: CosineAnnealingRestartLR
+    periods: [100000]
+    restart_weights: [1]
+    eta_min: !!float 1e-7
+
+  total_iter: 100000
+  warmup_iter: -1
+
+  # Triplet Objective
+  pixel_opt:
+    type: L1Loss
+    loss_weight: 1.0
+    reduction: mean
+
+  ssim_opt:
+    type: SSIMLoss
+    loss_weight: 0.5
+    reduction: mean
+
+  color_opt:
+    type: ColorCosineLoss
+    loss_weight: 0.1
+
+# Validation settings
+val:
+  val_freq: !!float 2000
+  save_img: true
+
+  metrics:
+    psnr_rgb:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: false
+    ssim_rgb:
+      type: calculate_ssim
+      crop_border: 0
+      test_y_channel: false
+    psnr_y:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: true
+    ssim_y:
+      type: calculate_ssim
+      crop_border: 0
+      test_y_channel: true
+
+logger:
+  print_freq: 1000
+  save_checkpoint_freq: !!float 2000
+  use_tb_logger: true
