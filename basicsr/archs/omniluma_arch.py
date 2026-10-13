@@ -66,14 +66,21 @@ class BilateralDualBlock(nn.Module):
 class OmniLumaNet(nn.Module):
     """
     OmniLumaNet (Unified SOTA Candidate):
-    - Path A: Direct Analytical Representation [RGB, Y, r, g, S] (6 ch)
-    - Path B: Professor's Photometric Inverted Luma Domain [1-Y, Cb, Cr, 1-r, 1-g, 1-S] (6 ch)
-    - Bilateral Cross-Domain Gated Blocks (from DIFIE)
-    - Global Dynamic Context Modulation (from DBIR)
-    - Decoupled Additive Retinex Delta (I + Delta_L * Delta_R) (from Multinex)
+    - Path A (Direct Domain, 7 channels):
+        * 3-ch Color: [R, G, B]
+        * 1-ch Grayscale: [Y]
+        * 3-ch Chroma: [r_norm, g_norm, sat]
+    - Path B (Professor's Inverted-Luma Domain, 7 channels):
+        * 3-ch Color: [1-Y, Cb, Cr]
+        * 1-ch Grayscale: [1-Y]
+        * 3-ch Chroma: [1-r_norm, 1-g_norm, 1-sat]
+    - Decoupled Additive Retinex Delta: I + Delta_L * Delta_R
     """
-    def __init__(self, in_channels=6, out_channels=3, base_channels=26, num_blocks=3):
+    def __init__(self, in_channels=7, out_channels=3, base_channels=26, num_blocks=3):
         super().__init__()
+        self.in_channels = in_channels
+        self.base_channels = base_channels
+
         self.stem_dir = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1)
         self.stem_inv = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1)
 
@@ -81,7 +88,7 @@ class OmniLumaNet(nn.Module):
             BilateralDualBlock(base_channels) for _ in range(num_blocks)
         ])
 
-        # Global Tone Context Module (DBIR-Net inspired)
+        # Global Tone Context Module
         self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
         self.global_mlp = nn.Sequential(
             nn.Linear(base_channels * 4, base_channels),
@@ -90,7 +97,8 @@ class OmniLumaNet(nn.Module):
             nn.Sigmoid()
         )
 
-        # Decoupled Additive Retinex Heads (Multinex formulation)
+        # Decoupled Additive Retinex Delta Heads
+        # 1-channel Grayscale Illumination Delta
         self.luma_head = nn.Sequential(
             DepthwiseSeparableConv(base_channels * 4, base_channels, kernel_size=3, padding=1),
             nn.LeakyReLU(0.1, inplace=True),
@@ -98,6 +106,7 @@ class OmniLumaNet(nn.Module):
             nn.Sigmoid()
         )
 
+        # 3-channel Colored Reflectance Delta
         self.chroma_head = nn.Sequential(
             DepthwiseSeparableConv(base_channels * 4, base_channels, kernel_size=3, padding=1),
             nn.LeakyReLU(0.1, inplace=True),
@@ -111,12 +120,16 @@ class OmniLumaNet(nn.Module):
         g = x[:, 1:2, :, :]
         b = x[:, 2:3, :, :]
 
-        # 1. Luminance & Chrominance (ITU-R BT.601)
+        # -------------------------------------------------------------
+        # 1. Luminance (1-ch Grayscale) & Chrominance (BT.601)
+        # -------------------------------------------------------------
         y  =  0.2990 * r + 0.5870 * g + 0.1140 * b
         cb = -0.1687 * r - 0.3313 * g + 0.5000 * b + 0.5
         cr =  0.5000 * r - 0.4187 * g - 0.0813 * b + 0.5
 
-        # 2. Illumination-invariant Chromaticity & Saturation
+        # -------------------------------------------------------------
+        # 2. Illumination-Invariant Chromaticity & Saturation (3-ch Color)
+        # -------------------------------------------------------------
         rgb_sum = (r + g + b).clamp_min(eps)
         r_norm = r / rgb_sum
         g_norm = g / rgb_sum
@@ -124,12 +137,28 @@ class OmniLumaNet(nn.Module):
         min_c, _ = torch.min(x, dim=1, keepdim=True)
         sat = (max_c - min_c) / (max_c.clamp_min(eps))
 
-        # Direct domain stack: [RGB, Y, r_norm, sat] (6 channels)
-        priors_dir = torch.cat([x, y, r_norm, sat], dim=1)
+        # -------------------------------------------------------------
+        # 3. Path A: Direct Domain Stack (7 channels)
+        #    - 3-ch Colored Image: [R, G, B]
+        #    - 1-ch Grayscale Luminance: [Y]
+        #    - 3-ch Chroma Feature Stack: [r_norm, g_norm, sat]
+        # -------------------------------------------------------------
+        color_3ch_dir = x
+        luma_1ch_dir  = y
+        chroma_3ch_dir = torch.cat([r_norm, g_norm, sat], dim=1)
+        priors_dir = torch.cat([color_3ch_dir, luma_1ch_dir, chroma_3ch_dir], dim=1)
 
-        # Professor's Inverted Luma domain stack: [1-Y, Cb, Cr, 1-r_norm, 1-g_norm, 1-sat] (6 channels)
-        # Note: ONLY luminance is inverted; Cb/Cr stay in color space
-        priors_inv = torch.cat([1.0 - y, cb, cr, 1.0 - r_norm, 1.0 - g_norm, 1.0 - sat], dim=1)
+        # -------------------------------------------------------------
+        # 4. Path B: Inverted Luma Domain Stack (7 channels)
+        #    - 3-ch Colored Image in Inverted Luma: [1-Y, Cb, Cr]
+        #    - 1-ch Grayscale Inverted Luminance: [1-Y]
+        #    - 3-ch Chroma Inverted Feature Stack: [1-r_norm, 1-g_norm, 1-sat]
+        # -------------------------------------------------------------
+        y_inv = 1.0 - y
+        color_3ch_inv  = torch.cat([y_inv, cb, cr], dim=1)
+        luma_1ch_inv   = y_inv
+        chroma_3ch_inv = torch.cat([1.0 - r_norm, 1.0 - g_norm, 1.0 - sat], dim=1)
+        priors_inv = torch.cat([color_3ch_inv, luma_1ch_inv, chroma_3ch_inv], dim=1)
 
         return priors_dir, priors_inv
 
@@ -146,7 +175,7 @@ class OmniLumaNet(nn.Module):
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
 
-        # 4. Multi-scale stem skip concatenation
+        # 4. Multi-scale stem skip concatenation (26 * 4 = 104 channels)
         f_fused = torch.cat([f_dir, f_inv, f_dir_0, f_inv_0], dim=1)
 
         # 5. Global context scaling
@@ -156,8 +185,8 @@ class OmniLumaNet(nn.Module):
         f_fused = f_fused * gamma
 
         # 6. Decoupled Additive Retinex Delta
-        delta_l = self.luma_head(f_fused)      # [B, 1, H, W] in [0, 1]
-        delta_r = self.chroma_head(f_fused)    # [B, 3, H, W] in [-1, 1]
+        delta_l = self.luma_head(f_fused)      # [B, 1, H, W] Grayscale illumination mask
+        delta_r = self.chroma_head(f_fused)    # [B, 3, H, W] Colored reflectance delta
 
         delta_i = delta_l * delta_r
         return torch.clamp(x + delta_i, 0.0, 1.0)
