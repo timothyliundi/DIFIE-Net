@@ -4,28 +4,10 @@ import torch.nn.functional as F
 from basicsr.utils.registry import ARCH_REGISTRY
 
 
-class LayerNormChannel(nn.Module):
-    """
-    Channel-wise Layer Normalization for 4D Image Tensors [B, C, H, W].
-    Operates without batch dependency to preserve absolute low-light illumination.
-    """
-    def __init__(self, channels: int, eps: float = 1e-6):
-        super().__init__()
-        self.gamma = nn.Parameter(torch.ones(1, channels, 1, 1))
-        self.beta = nn.Parameter(torch.zeros(1, channels, 1, 1))
-        self.eps = eps
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mean = x.mean(dim=1, keepdim=True)
-        var = (x - mean).pow(2).mean(dim=1, keepdim=True)
-        x_norm = (x - mean) / torch.sqrt(var + self.eps)
-        return self.gamma * x_norm + self.beta
-
-
 class SEBlock(nn.Module):
     """
-    Squeeze-and-Excitation Channel Attention (adapted from Multinex MSEFBlock).
-    Uses a 16:1 parameter reduction ratio with ReLU and Tanh gating.
+    Squeeze-and-Excitation Channel Attention with strictly positive Sigmoid scaling.
+    Applies non-destructive channel recalibration in [0, 1].
     """
     def __init__(self, channels: int, reduction_ratio: int = 16):
         super().__init__()
@@ -37,7 +19,7 @@ class SEBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = self.pool(x)
         w = F.relu(self.fc1(w), inplace=True)
-        w = torch.tanh(self.fc2(w))
+        w = torch.sigmoid(self.fc2(w))
         return x * w
 
 
@@ -62,16 +44,15 @@ class SimpleGate(nn.Module):
 
 class BilateralDualBlockMSEF(nn.Module):
     """
-    Enhanced Bilateral Cross-Modulation Block with Multinex-style MSEF gating:
-    - LayerNormChannel normalizes channel variance per pixel without cross-batch pollution.
-    - Squeeze-and-Excitation (SEBlock) dynamically suppresses noise channels.
-    - Large-kernel 7x7 Depthwise Spatial Conv + SimpleGate captures ambient lighting.
-    - Bilateral Mutual Attention exchanges tone context between direct and inverted paths.
+    Bilateral Dual Block without zero-mean LayerNorm degradation:
+    - Pure 7x7 Depthwise Spatial Convolution captures ambient illumination.
+    - SE channel gating (Sigmoid) selectively suppresses sensor noise.
+    - SimpleGate provides parameter-free, non-saturating non-linearity.
+    - Bilateral mutual modulation shares structural context across domains.
     """
     def __init__(self, channels: int, reduction_ratio: int = 16):
         super().__init__()
         # Direct RGB branch components
-        self.dir_norm = LayerNormChannel(channels)
         self.dir_spatial = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
         self.dir_se = SEBlock(channels, reduction_ratio=reduction_ratio)
         self.dir_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
@@ -79,7 +60,6 @@ class BilateralDualBlockMSEF(nn.Module):
         self.dir_proj2 = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
 
         # Inverted Luma (1-Y) branch components
-        self.inv_norm = LayerNormChannel(channels)
         self.inv_spatial = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
         self.inv_se = SEBlock(channels, reduction_ratio=reduction_ratio)
         self.inv_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
@@ -96,14 +76,12 @@ class BilateralDualBlockMSEF(nn.Module):
         )
 
     def forward(self, f_dir: torch.Tensor, f_inv: torch.Tensor):
-        # Direct Branch: LayerNorm -> DW Conv * SE Attention -> Gated 1x1 MLP -> Skip
-        d_norm = self.dir_norm(f_dir)
-        d_fused = self.dir_spatial(d_norm) * self.dir_se(d_norm)
+        # Direct Branch: DW Conv * SE Attention -> SimpleGate MLP -> Residual
+        d_fused = self.dir_spatial(f_dir) * self.dir_se(f_dir)
         d_feat = self.dir_proj2(self.dir_gate(self.dir_proj1(d_fused))) + f_dir
 
-        # Inverted Branch: LayerNorm -> DW Conv * SE Attention -> Gated 1x1 MLP -> Skip
-        i_norm = self.inv_norm(f_inv)
-        i_fused = self.inv_spatial(i_norm) * self.inv_se(i_norm)
+        # Inverted Branch: DW Conv * SE Attention -> SimpleGate MLP -> Residual
+        i_fused = self.inv_spatial(f_inv) * self.inv_se(f_inv)
         i_feat = self.inv_proj2(self.inv_gate(self.inv_proj1(i_fused))) + f_inv
 
         # Cross-Domain Bilateral Gating
@@ -116,18 +94,10 @@ class BilateralDualBlockMSEF(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet v2 (Enhanced with Multinex MSEF & LayerNormChannel):
-    - Path A (Direct Domain, 7 channels):
-        * 3-ch Color: [R, G, B]
-        * 1-ch Grayscale: [Y]
-        * 3-ch Chroma: [r_norm, g_norm, sat]
-    - Path B (Professor's Inverted-Luma Domain, 7 channels):
-        * 3-ch Color: [1-Y, Cb, Cr]
-        * 1-ch Grayscale: [1-Y]
-        * 3-ch Chroma: [1-r_norm, 1-g_norm, 1-sat]
-    - BilateralDualBlockMSEF with per-channel LayerNorm and SE gating.
-    - Global Dynamic Context Modulation (GTC).
-    - Decoupled Additive Retinex Delta: I + Delta_L * Delta_R.
+    OmniLumaNet v3:
+    - Aligned 7-ch Direct Domain Stack vs. 7-ch Inverted Luma Domain Stack.
+    - Decoupled Additive Retinex Formulation: I + Delta_L * Delta_R.
+    - Stabilized gradient flow via Sigmoid SE and unrestrained feature intensities.
     """
     def __init__(self, in_channels: int = 7, out_channels: int = 3, base_channels: int = 26, num_blocks: int = 3):
         super().__init__()
@@ -173,16 +143,12 @@ class OmniLumaNet(nn.Module):
         g = x[:, 1:2, :, :]
         b = x[:, 2:3, :, :]
 
-        # -------------------------------------------------------------
-        # 1. Luminance (1-ch Grayscale) & Chrominance (ITU-R BT.601)
-        # -------------------------------------------------------------
+        # 1. Luminance & Chrominance (ITU-R BT.601)
         y  =  0.2990 * r + 0.5870 * g + 0.1140 * b
         cb = -0.1687 * r - 0.3313 * g + 0.5000 * b + 0.5
         cr =  0.5000 * r - 0.4187 * g - 0.0813 * b + 0.5
 
-        # -------------------------------------------------------------
-        # 2. Illumination-Invariant Chromaticity & Saturation (3-ch Color)
-        # -------------------------------------------------------------
+        # 2. Illumination-Invariant Chromaticity & Saturation
         rgb_sum = (r + g + b).clamp_min(eps)
         r_norm = r / rgb_sum
         g_norm = g / rgb_sum
@@ -190,23 +156,15 @@ class OmniLumaNet(nn.Module):
         min_c, _ = torch.min(x, dim=1, keepdim=True)
         sat = (max_c - min_c) / (max_c.clamp_min(eps))
 
-        # -------------------------------------------------------------
         # 3. Path A: Direct Domain Stack (7 channels)
-        #    - 3-ch Colored Image: [R, G, B]
-        #    - 1-ch Grayscale Luminance: [Y]
-        #    - 3-ch Chroma Feature Stack: [r_norm, g_norm, sat]
-        # -------------------------------------------------------------
+        # [R, G, B, Y, r_norm, g_norm, sat]
         color_3ch_dir = x
         luma_1ch_dir  = y
         chroma_3ch_dir = torch.cat([r_norm, g_norm, sat], dim=1)
         priors_dir = torch.cat([color_3ch_dir, luma_1ch_dir, chroma_3ch_dir], dim=1)
 
-        # -------------------------------------------------------------
         # 4. Path B: Inverted Luma Domain Stack (7 channels)
-        #    - 3-ch Colored Image in Inverted Luma: [1-Y, Cb, Cr]
-        #    - 1-ch Grayscale Inverted Luminance: [1-Y]
-        #    - 3-ch Chroma Inverted Feature Stack: [1-r_norm, 1-g_norm, 1-sat]
-        # -------------------------------------------------------------
+        # [1-Y, Cb, Cr, 1-Y, 1-r_norm, 1-g_norm, 1-sat]
         y_inv = 1.0 - y
         color_3ch_inv  = torch.cat([y_inv, cb, cr], dim=1)
         luma_1ch_inv   = y_inv
@@ -223,7 +181,7 @@ class OmniLumaNet(nn.Module):
         f_dir_0 = self.stem_dir(p_dir)
         f_inv_0 = self.stem_inv(p_inv)
 
-        # 3. Bilateral Dual Inversion Blocks with LayerNorm + SE
+        # 3. Bilateral Dual Inversion Blocks
         f_dir, f_inv = f_dir_0, f_inv_0
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
@@ -238,8 +196,8 @@ class OmniLumaNet(nn.Module):
         f_fused = f_fused * gamma
 
         # 6. Decoupled Additive Retinex Delta
-        delta_l = self.luma_head(f_fused)      # [B, 1, H, W] Grayscale illumination mask
-        delta_r = self.chroma_head(f_fused)    # [B, 3, H, W] Colored reflectance delta
+        delta_l = self.luma_head(f_fused)
+        delta_r = self.chroma_head(f_fused)
 
         delta_i = delta_l * delta_r
         return torch.clamp(x + delta_i, 0.0, 1.0)
