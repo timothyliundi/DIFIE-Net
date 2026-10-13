@@ -34,7 +34,7 @@ datasets:
 # Unified Architecture
 network_g:
   type: OmniLumaNet
-  in_channels: 6
+  in_channels: 7
   out_channels: 3
   base_channels: 26
   num_blocks: 3
