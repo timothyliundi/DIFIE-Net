@@ -5,7 +5,7 @@ import torch
 from basicsr.archs.omniluma_arch import OmniLumaNet
 from thop import clever_format, profile
 
-model = OmniLumaNet(in_channels=6, out_channels=3, base_channels=26, num_blocks=3)
+model = OmniLumaNet(in_channels=7, out_channels=3, c1=20, c2=32)
 model.eval()
 
 total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
