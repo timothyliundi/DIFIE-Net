@@ -35,7 +35,7 @@ class MultiScaleSpatialDW(nn.Module):
     Dual-Receptive Field Depthwise Convolution:
     - Path A: 7x7 Depthwise Conv (dilation=1, RF=7)
     - Path B: 5x5 Dilated Depthwise Conv (dilation=2, RF=9)
-    Captures both localized edge transitions and broad illumination spread.
+    Captures localized edge transitions and broad illumination spread.
     """
     def __init__(self, channels: int):
         super().__init__()
@@ -106,13 +106,13 @@ class DepthwiseSeparableConv(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet-v4:
-    - Lossless Invertible PixelUnshuffle / PixelShuffle multi-scale hierarchy.
-    - Dilated Multi-Scale Depthwise kernels inside Bilateral Dual Blocks.
-    - Decoupled Illumination & Reflectance Paths (Inverted Luma -> Luma Head, Direct RGB -> Chroma Head).
+    OmniLumaNet-v5:
+    - Non-constricting PixelUnshuffle downsampling (c1*4 -> c2=48).
+    - Multi-Scale Spatial Convolutions with dilated depthwise branches.
+    - Full-context Illumination and Reflectance Decoupled Retinex heads.
     - Stabilized Residual Tone Context.
     """
-    def __init__(self, in_channels: int = 7, out_channels: int = 3, c1: int = 24, c2: int = 36):
+    def __init__(self, in_channels: int = 7, out_channels: int = 3, c1: int = 24, c2: int = 48):
         super().__init__()
         self.in_channels = in_channels
         self.c1 = c1
@@ -125,24 +125,30 @@ class OmniLumaNet(nn.Module):
         # Level 1 Block (Full Resolution)
         self.block_lvl1 = BilateralDualBlockMS(c1)
 
-        # Lossless Invertible Downsampling: (c1 -> c1 * 4 -> c2)
+        # Lossless Invertible Downsampling: (c1 -> c1 * 4 = 96 -> c2 = 48)
         self.unshuffle = nn.PixelUnshuffle(downscale_factor=2)
-        self.down_proj_dir = nn.Conv2d(c1 * 4, c2, kernel_size=1, bias=True)
-        self.down_proj_inv = nn.Conv2d(c1 * 4, c2, kernel_size=1, bias=True)
+        self.down_proj_dir = nn.Sequential(
+            nn.Conv2d(c1 * 4, c2, kernel_size=1, bias=True),
+            nn.LeakyReLU(0.1, inplace=True)
+        )
+        self.down_proj_inv = nn.Sequential(
+            nn.Conv2d(c1 * 4, c2, kernel_size=1, bias=True),
+            nn.LeakyReLU(0.1, inplace=True)
+        )
 
         # Level 2 Context Trunk (Half Resolution)
         self.block_lvl2_1 = BilateralDualBlockMS(c2)
         self.block_lvl2_2 = BilateralDualBlockMS(c2)
 
-        # Lossless Upsampling: (c2 -> c1 * 4 -> c1 via PixelShuffle)
+        # Lossless Upsampling: (c2 = 48 -> c1 * 4 = 96 -> c1 = 24 via PixelShuffle)
         self.up_proj_dir = nn.Conv2d(c2, c1 * 4, kernel_size=1, bias=True)
         self.up_proj_inv = nn.Conv2d(c2, c1 * 4, kernel_size=1, bias=True)
         self.shuffle = nn.PixelShuffle(upscale_factor=2)
 
-        # Refinement Fusion Block
+        # Level 1 Refinement Fusion Block
         self.block_refine = BilateralDualBlockMS(c1)
 
-        # Global Tone Residual Context
+        # Global Tone Context Residual Modulation
         self.tone_pool = nn.AdaptiveAvgPool2d(1)
         self.tone_mlp = nn.Sequential(
             nn.Conv2d(c1 * 2, c1, kernel_size=1, bias=True),
@@ -152,17 +158,17 @@ class OmniLumaNet(nn.Module):
         )
 
         # Decoupled Additive Retinex Heads
-        # Illumination head is primarily driven by Inverted-Luma path
+        # Illumination Head receives full fused representation (c1*2)
         self.luma_head = nn.Sequential(
-            DepthwiseSeparableConv(c1, c1, kernel_size=3, padding=1),
+            DepthwiseSeparableConv(c1 * 2, c1, kernel_size=3, padding=1),
             nn.LeakyReLU(0.1, inplace=True),
             nn.Conv2d(c1, 1, kernel_size=1, bias=True),
             nn.Sigmoid()
         )
 
-        # Chroma / Reflectance head is primarily driven by Direct RGB path
+        # Chroma / Reflectance Head receives full fused representation (c1*2)
         self.chroma_head = nn.Sequential(
-            DepthwiseSeparableConv(c1, c1, kernel_size=3, padding=1),
+            DepthwiseSeparableConv(c1 * 2, c1, kernel_size=3, padding=1),
             nn.LeakyReLU(0.1, inplace=True),
             nn.Conv2d(c1, out_channels, kernel_size=1, bias=True),
             nn.Tanh()
@@ -225,11 +231,9 @@ class OmniLumaNet(nn.Module):
         fused = torch.cat([d_out, i_out], dim=1)
         tone_delta = self.tone_mlp(self.tone_pool(fused))
         fused = fused + fused * tone_delta
-        d_final, i_final = fused.chunk(2, dim=1)
 
-        # 8. Decoupled Additive Retinex Heads
-        # Illumination delta from inverted path, Chroma delta from direct path
-        delta_l = self.luma_head(i_final)
-        delta_r = self.chroma_head(d_final)
+        # 8. Decoupled Additive Retinex Heads (both fed by full multi-domain fused features)
+        delta_l = self.luma_head(fused)
+        delta_r = self.chroma_head(fused)
 
         return torch.clamp(x + delta_l * delta_r, 0.0, 1.0)
