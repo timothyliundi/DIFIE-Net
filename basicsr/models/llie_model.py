@@ -7,7 +7,7 @@ from basicsr.utils.registry import MODEL_REGISTRY
 
 @MODEL_REGISTRY.register()
 class LLIEModel(SRModel):
-    """Model wrapper supporting L1, SSIM, and Color-consistency objectives."""
+    """Model wrapper supporting Pixel, SSIM, Color, and Mean Illumination objectives."""
     def init_training_settings(self):
         super().init_training_settings()
         train_opt = self.opt['train']
@@ -24,6 +24,12 @@ class LLIEModel(SRModel):
         else:
             self.cri_color = None
 
+        # Mean Illumination Anchor Loss
+        if train_opt.get('mean_opt'):
+            self.cri_mean = build_loss(train_opt['mean_opt']).to(self.device)
+        else:
+            self.cri_mean = None
+
     def optimize_parameters(self, current_iter):
         self.optimizer_g.zero_grad()
         self.output = self.net_g(self.lq)
@@ -31,7 +37,7 @@ class LLIEModel(SRModel):
         l_total = 0
         loss_dict = OrderedDict()
 
-        # 1. Pixel L1 Loss
+        # 1. Pixel (Charbonnier/L1) Loss
         if self.cri_pix:
             l_pix = self.cri_pix(self.output, self.gt)
             l_total += l_pix
@@ -48,6 +54,12 @@ class LLIEModel(SRModel):
             l_color = self.cri_color(self.output, self.gt)
             l_total += l_color
             loss_dict['l_color'] = l_color
+
+        # 4. Global Illumination Anchor Loss
+        if self.cri_mean:
+            l_mean = self.cri_mean(self.output, self.gt)
+            l_total += l_mean
+            loss_dict['l_mean'] = l_mean
 
         l_total.backward()
         self.optimizer_g.step()
