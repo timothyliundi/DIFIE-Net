@@ -92,9 +92,9 @@ class OmniLumaNet(nn.Module):
         eps = 1e-6
         r, g, b = x[:, 0:1, :, :], x[:, 1:2, :, :], x[:, 2:3, :, :]
 
-        y  =  0.2990 * r + 0.5870 * g + 0.1140 * b[cite: 7]
-        cb = -0.1687 * r - 0.3313 * g + 0.5000 * b + 0.5[cite: 7]
-        cr =  0.5000 * r - 0.4187 * g - 0.0813 * b + 0.5[cite: 7]
+        y  =  0.2990 * r + 0.5870 * g + 0.1140 * b
+        cb = -0.1687 * r - 0.3313 * g + 0.5000 * b + 0.5
+        cr =  0.5000 * r - 0.4187 * g - 0.0813 * b + 0.5
 
         rgb_sum = (r + g + b).clamp_min(eps)
         r_norm, g_norm = r / rgb_sum, g / rgb_sum
