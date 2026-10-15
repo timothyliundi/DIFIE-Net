@@ -72,6 +72,10 @@ train:
   color_opt:
     type: ColorCosineLoss
     loss_weight: 0.05
+  
+  mean_opt:
+    type: MeanIlluminationLoss
+    loss_weight: 0.15
 
 val:
   val_freq: !!float 500

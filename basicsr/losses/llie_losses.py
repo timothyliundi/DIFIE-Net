@@ -91,3 +91,21 @@ class FFTLoss(nn.Module):
 
         loss = F.l1_loss(pred_mag, target_mag, reduction=self.reduction)
         return self.loss_weight * loss
+
+@LOSS_REGISTRY.register()
+class MeanIlluminationLoss(nn.Module):
+    """
+    Penalizes global DC brightness mismatch across entire patches:
+    L_mean = |mean(I_pred) - mean(I_gt)|
+    Anchors scene exposure and stops batch-to-batch PSNR bouncing.
+    """
+    def __init__(self, loss_weight: float = 1.0, reduction: str = 'mean'):
+        super().__init__()
+        self.loss_weight = loss_weight
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        # Compute mean intensity per image: shape (B, 1, 1, 1)
+        pred_mean = pred.mean(dim=[-3, -2, -1])
+        target_mean = target.mean(dim=[-3, -2, -1])
+        loss = torch.abs(pred_mean - target_mean).mean()
+        return self.loss_weight * loss
