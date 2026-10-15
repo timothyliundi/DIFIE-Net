@@ -36,7 +36,7 @@ class BilateralBlock(nn.Module):
         self.dir_se = SEBlock(channels)
         self.dir_proj2 = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
 
-        # Inverted (1-Y) branch
+        # Inverted (1-RGB) branch
         self.inv_dw = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
         self.inv_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
         self.inv_gate = SimpleGate()
@@ -64,7 +64,13 @@ class BilateralBlock(nn.Module):
 
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
-    def __init__(self, in_channels: int = 7, out_channels: int = 3, base_channels: int = 24, num_blocks: int = 3):
+    """
+    OmniLumaNet-DualRGB:
+    - Symmetrical Direct [RGB, Y] vs. Inverted [1-RGB, 1-Y] domain stacks (4-ch each).
+    - Eliminates chromaticity division noise.
+    - Flat 3-block Bilateral Trunk with direct additive residual reconstruction.
+    """
+    def __init__(self, in_channels: int = 4, out_channels: int = 3, base_channels: int = 28, num_blocks: int = 3):
         super().__init__()
         self.in_channels = in_channels
         self.base_channels = base_channels
@@ -89,23 +95,15 @@ class OmniLumaNet(nn.Module):
         )
 
     def extract_priors(self, x: torch.Tensor):
-        eps = 1e-6
+        # 1. Analytical Luminance (ITU-R BT.601)
         r, g, b = x[:, 0:1, :, :], x[:, 1:2, :, :], x[:, 2:3, :, :]
+        y = 0.2990 * r + 0.5870 * g + 0.1140 * b
 
-        y  =  0.2990 * r + 0.5870 * g + 0.1140 * b
-        cb = -0.1687 * r - 0.3313 * g + 0.5000 * b + 0.5
-        cr =  0.5000 * r - 0.4187 * g - 0.0813 * b + 0.5
+        # 2. Path A: Direct Stack [R, G, B, Y] (4 channels)
+        priors_dir = torch.cat([x, y], dim=1)
 
-        rgb_sum = (r + g + b).clamp_min(eps)
-        r_norm, g_norm = r / rgb_sum, g / rgb_sum
-        max_c, _ = torch.max(x, dim=1, keepdim=True)
-        min_c, _ = torch.min(x, dim=1, keepdim=True)
-        sat = (max_c - min_c) / max_c.clamp_min(eps)
-
-        priors_dir = torch.cat([x, y, r_norm, g_norm, sat], dim=1)
-
-        y_inv = 1.0 - y
-        priors_inv = torch.cat([y_inv, cb, cr, y_inv, 1.0 - r_norm, 1.0 - g_norm, 1.0 - sat], dim=1)
+        # 3. Path B: Inverted Complement Stack [1-R, 1-G, 1-B, 1-Y] (4 channels)
+        priors_inv = 1.0 - priors_dir
 
         return priors_dir, priors_inv
 
