@@ -65,43 +65,33 @@ class BilateralBlock(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet-Gamma (~41.2K parameters):
-    - Dual-Domain Symmetrical Priors [RGB, Y] vs [1-RGB, 1-Y]
-    - Dynamic Image-Adaptive Gamma Base: I_base = clamp(x, 1e-4, 1.0) ** gamma
-    - 3-Block Bilateral Spatial Trunk for local detail & residual denoising
-    - Total Output: clamp(I_base + residual, 0.0, 1.0)
+    OmniLumaNet-RetinexDelta (~42.8K parameters):
+    - Dual-Domain Priors: [RGB, Y] vs [1-RGB, 1-Y]
+    - Symmetrical 3-Block Bilateral Trunk
+    - Unconstrained Multinex-style Retinex Delta: X + Delta_L * Delta_R
     """
     def __init__(self, in_channels: int = 4, out_channels: int = 3, base_channels: int = 28, num_blocks: int = 3):
         super().__init__()
         self.in_channels = in_channels
         self.base_channels = base_channels
 
-        # Dual domain stems
         self.stem_dir = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1, bias=True)
         self.stem_inv = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1, bias=True)
 
-        # 3-Block Bilateral Trunk
         self.blocks = nn.ModuleList([
             BilateralBlock(base_channels) for _ in range(num_blocks)
         ])
 
-        # Dual-branch fusion projection
-        self.fusion = nn.Sequential(
-            nn.Conv2d(base_channels * 2, base_channels, kernel_size=1, bias=True),
-            nn.LeakyReLU(0.1, inplace=True)
+        # Luminance correction head (from inverted domain branch)
+        self.luma_head = nn.Sequential(
+            nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
+            nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
+            nn.LeakyReLU(0.1, inplace=True),
+            nn.Conv2d(base_channels, 1, kernel_size=3, padding=1, bias=True)
         )
 
-        # Image-Adaptive Dynamic Gamma Predictor (Outputs 3-channel gamma in [0.25, 0.95])
-        self.gamma_pool = nn.AdaptiveAvgPool2d(1)
-        self.gamma_mlp = nn.Sequential(
-            nn.Conv2d(base_channels, base_channels // 2, kernel_size=1, bias=True),
-            nn.GELU(),
-            nn.Conv2d(base_channels // 2, out_channels, kernel_size=1, bias=True),
-            nn.Sigmoid()  # Mapped to [0.25, 0.95] below
-        )
-
-        # Local High-Frequency Residual Head
-        self.head = nn.Sequential(
+        # Reflectance/chroma correction head (from direct domain branch)
+        self.refl_head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
             nn.LeakyReLU(0.1, inplace=True),
@@ -123,17 +113,10 @@ class OmniLumaNet(nn.Module):
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
 
-        fused = self.fusion(torch.cat([f_dir, f_inv], dim=1))
+        delta_l = self.luma_head(f_inv)
+        delta_r = self.refl_head(f_dir)
 
-        # 1. Predict image-specific dynamic gamma curve in [0.25, 0.95]
-        # Low gamma (<1.0) brightens dark tones naturally according to power law
-        gamma = 0.25 + 0.70 * self.gamma_mlp(self.gamma_pool(fused))
-        
-        # 2. Physics-based Non-linear Gamma Base
-        x_safe = torch.clamp(x, min=1e-4, max=1.0)
-        i_gamma = torch.pow(x_safe, gamma)
+        # Multinex Retinex Enhancement Delta
+        delta_i = delta_l * delta_r
 
-        # 3. High-Frequency Additive Residual Correction
-        residual = self.head(fused)
-
-        return torch.clamp(i_gamma + residual, 0.0, 1.0)
+        return torch.clamp(x + delta_i, 0.0, 1.0)
