@@ -75,10 +75,11 @@ class BilateralBlock(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet-Lite (Ultra-lightweight, ~37K parameters):
+    OmniLumaNet-Lite with Global Exposure Calibration (~33K parameters):
     - Aligned Dual-Domain Priors (7-ch Direct, 7-ch Inverted Luma)
-    - Flat 3-block Bilateral Trunk (No lossy downsampling, no parameter bloat)
-    - Direct Additive Residual Reconstruction (Uncoupled gradient flow)
+    - Flat 3-block Bilateral Trunk
+    - Learnable Global Exposure Gain (solves global brightness drift)
+    - Direct Additive Residual Reconstruction
     """
     def __init__(self, in_channels: int = 7, out_channels: int = 3, base_channels: int = 24, num_blocks: int = 3):
         super().__init__()
@@ -100,7 +101,16 @@ class OmniLumaNet(nn.Module):
             nn.LeakyReLU(0.1, inplace=True)
         )
 
-        # Single direct residual head (eliminates delta_L * delta_R coupling)
+        # Global Exposure Gain Module (Analytical luminance -> Global scalar adjustment)
+        self.global_pool = nn.AdaptiveAvgPool2d(1)
+        self.global_gain = nn.Sequential(
+            nn.Conv2d(base_channels, base_channels // 2, kernel_size=1, bias=True),
+            nn.GELU(),
+            nn.Conv2d(base_channels // 2, 1, kernel_size=1, bias=True),
+            nn.Tanh()  # Residual gain centered at 0 in [-0.5, +0.5]
+        )
+
+        # Single direct residual head
         self.head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
@@ -114,7 +124,7 @@ class OmniLumaNet(nn.Module):
         g = x[:, 1:2, :, :]
         b = x[:, 2:3, :, :]
 
-        # 1. Luminance & Chrominance (ITU-R BT.601)
+        # 1. Luminance & Chrominance (ITU-R BT.601)[cite: 7]
         y  =  0.2990 * r + 0.5870 * g + 0.1140 * b
         cb = -0.1687 * r - 0.3313 * g + 0.5000 * b + 0.5
         cr =  0.5000 * r - 0.4187 * g - 0.0813 * b + 0.5
@@ -146,6 +156,11 @@ class OmniLumaNet(nn.Module):
             f_dir, f_inv = block(f_dir, f_inv)
 
         fused = self.fusion(torch.cat([f_dir, f_inv], dim=1))
+        
+        # Compute global scene exposure multiplier (1.0 + gain)
+        gain = 1.0 + 0.5 * self.global_gain(self.global_pool(fused))
+        
+        # Direct local residual delta
         residual = self.head(fused)
 
-        return torch.clamp(x + residual, 0.0, 1.0)
+        return torch.clamp(gain * x + residual, 0.0, 1.0)

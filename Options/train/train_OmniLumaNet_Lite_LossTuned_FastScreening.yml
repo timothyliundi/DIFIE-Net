@@ -1,0 +1,101 @@
+name: OmniLumaNet_Lite_LossTuned_FastScreening_20k_LOLv2_Real
+model_type: LLIEModel
+scale: 1
+num_gpu: 1
+manual_seed: 42
+
+datasets:
+  train:
+    name: LOLv2_Real_Train
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv2/Real_captured/Train/Normal
+    dataroot_lq: data/LOLv2/Real_captured/Train/Low
+    io_backend:
+      type: disk
+
+    gt_size: 128              # 4x fast screening patch size[cite: 14]
+    use_hflip: true
+    use_rot: true
+
+    use_shuffle: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 8
+    dataset_enlarge_ratio: 1
+
+  val:
+    name: LOLv2_Real_Test
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv2/Real_captured/Test/Normal
+    dataroot_lq: data/LOLv2/Real_captured/Test/Low
+    io_backend:
+      type: disk
+
+network_g:
+  type: OmniLumaNet
+  in_channels: 7
+  out_channels: 3
+  base_channels: 24
+  num_blocks: 3
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  optim_g:
+    type: Adam
+    lr: !!float 2e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: CosineAnnealingRestartLR
+    periods: [20000]
+    restart_weights: [1]
+    eta_min: !!float 2e-5     # Floor at 2e-5: keeps optimizer agile enough to avoid late-stage exposure drift
+
+  total_iter: 20000           # ~44 minutes
+  warmup_iter: -1
+
+  pixel_opt:
+    type: CharbonnierLoss     # Primary reconstruction anchor (97% of gradient budget)
+    loss_weight: 1.0
+    reduction: mean
+    eps: !!float 1e-6
+
+  ssim_opt:
+    type: SSIMLoss
+    loss_weight: 0.02         # Reduced from 0.1 to 0.02: prevents SSIM contrast from overriding mean pixel accuracy[cite: 16]
+    reduction: mean
+
+  color_opt:
+    type: ColorCosineLoss
+    loss_weight: 0.05
+
+val:
+  val_freq: !!float 1000      # Validate every 1,000 steps[cite: 14]
+  save_img: false
+
+  metrics:
+    psnr_rgb:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: false
+    ssim_rgb:
+      type: calculate_ssim
+      crop_border: 0
+      test_y_channel: false
+    psnr_y:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: true
+    ssim_y:
+      type: calculate_ssim
+      crop_border: 0
+      test_y_channel: true
+
+logger:
+  print_freq: 200
+  save_checkpoint_freq: !!float 1000
+  use_tb_logger: true
