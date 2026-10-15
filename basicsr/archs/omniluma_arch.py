@@ -29,14 +29,14 @@ class SEBlock(nn.Module):
 class BilateralBlock(nn.Module):
     def __init__(self, channels: int):
         super().__init__()
-        # Direct RGB branch
+        # Direct branch
         self.dir_dw = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
         self.dir_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
         self.dir_gate = SimpleGate()
         self.dir_se = SEBlock(channels)
         self.dir_proj2 = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
 
-        # Inverted (1-RGB) branch
+        # Inverted branch
         self.inv_dw = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
         self.inv_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
         self.inv_gate = SimpleGate()
@@ -65,10 +65,11 @@ class BilateralBlock(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet-RetinexDelta (~42.8K parameters):
-    - Dual-Domain Priors: [RGB, Y] vs [1-RGB, 1-Y]
-    - Symmetrical 3-Block Bilateral Trunk
-    - Unconstrained Multinex-style Retinex Delta: X + Delta_L * Delta_R
+    OmniLumaNet-RetinexDelta v2 (~42.1K parameters):
+    - Direct [RGB, Y] & Inverted [1-RGB, 1-Y] bilateral priors
+    - 3 Symmetrical Bilateral Blocks
+    - Unified Bilateral Fusion trunk feeding dual Retinex Heads
+    - Unconstrained Retinex Delta: X + (Delta_L * Delta_R)
     """
     def __init__(self, in_channels: int = 4, out_channels: int = 3, base_channels: int = 28, num_blocks: int = 3):
         super().__init__()
@@ -82,7 +83,13 @@ class OmniLumaNet(nn.Module):
             BilateralBlock(base_channels) for _ in range(num_blocks)
         ])
 
-        # Luminance correction head (from inverted domain branch)
+        # Unified Fusion: blends direct and inverted features before decomposition
+        self.fusion = nn.Sequential(
+            nn.Conv2d(base_channels * 2, base_channels, kernel_size=1, bias=True),
+            nn.LeakyReLU(0.1, inplace=True)
+        )
+
+        # Luminance head: extracts spatial light modulation from unified bilateral features
         self.luma_head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
@@ -90,7 +97,7 @@ class OmniLumaNet(nn.Module):
             nn.Conv2d(base_channels, 1, kernel_size=3, padding=1, bias=True)
         )
 
-        # Reflectance/chroma correction head (from direct domain branch)
+        # Reflectance head: extracts chromatic texture from unified bilateral features
         self.refl_head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
@@ -113,10 +120,14 @@ class OmniLumaNet(nn.Module):
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
 
-        delta_l = self.luma_head(f_inv)
-        delta_r = self.refl_head(f_dir)
+        # Unified bilateral fusion
+        fused = self.fusion(torch.cat([f_dir, f_inv], dim=1))
 
-        # Multinex Retinex Enhancement Delta
+        # Both Retinex factors now have access to complete scene context
+        delta_l = self.luma_head(fused)
+        delta_r = self.refl_head(fused)
+
+        # Multinex-style Unconstrained Enhancement Delta
         delta_i = delta_l * delta_r
 
         return torch.clamp(x + delta_i, 0.0, 1.0)
