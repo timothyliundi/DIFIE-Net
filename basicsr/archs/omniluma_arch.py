@@ -26,18 +26,36 @@ class SEBlock(nn.Module):
         return x * self.fc(self.pool(x))
 
 
+class MultiScaleDWConv(nn.Module):
+    """
+    Splits channels into local (d=1) and wide contextual (d=3) depthwise paths.
+    Expands effective receptive field across the 256x256 patch with lower parameter count than 7x7.
+    """
+    def __init__(self, channels: int):
+        super().__init__()
+        c_half = channels // 2
+        self.dw_local = nn.Conv2d(c_half, c_half, kernel_size=3, padding=1, dilation=1, groups=c_half, bias=True)
+        self.dw_wide = nn.Conv2d(c_half, c_half, kernel_size=3, padding=3, dilation=3, groups=c_half, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x1, x2 = x.chunk(2, dim=1)
+        out1 = self.dw_local(x1)
+        out2 = self.dw_wide(x2)
+        return torch.cat([out1, out2], dim=1)
+
+
 class BilateralBlock(nn.Module):
     def __init__(self, channels: int):
         super().__init__()
         # Direct branch
-        self.dir_dw = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
+        self.dir_dw = MultiScaleDWConv(channels)
         self.dir_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
         self.dir_gate = SimpleGate()
         self.dir_se = SEBlock(channels)
         self.dir_proj2 = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
 
         # Inverted branch
-        self.inv_dw = nn.Conv2d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=True)
+        self.inv_dw = MultiScaleDWConv(channels)
         self.inv_proj1 = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
         self.inv_gate = SimpleGate()
         self.inv_se = SEBlock(channels)
@@ -65,11 +83,10 @@ class BilateralBlock(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet-RetinexDelta v2 (~42.1K parameters):
-    - Direct [RGB, Y] & Inverted [1-RGB, 1-Y] bilateral priors
-    - 3 Symmetrical Bilateral Blocks
-    - Unified Bilateral Fusion trunk feeding dual Retinex Heads
-    - Unconstrained Retinex Delta: X + (Delta_L * Delta_R)
+    OmniLumaNet-MSMod (~41.8K parameters):
+    - Multi-scale dilated bilateral receptive fields (d=1, d=3)
+    - Inverted-to-Direct Affine Illumination Modulation
+    - Dual Retinex Delta reconstruction: X + Delta_L * Delta_R
     """
     def __init__(self, in_channels: int = 4, out_channels: int = 3, base_channels: int = 28, num_blocks: int = 3):
         super().__init__()
@@ -83,13 +100,14 @@ class OmniLumaNet(nn.Module):
             BilateralBlock(base_channels) for _ in range(num_blocks)
         ])
 
-        # Unified Fusion: blends direct and inverted features before decomposition
-        self.fusion = nn.Sequential(
-            nn.Conv2d(base_channels * 2, base_channels, kernel_size=1, bias=True),
-            nn.LeakyReLU(0.1, inplace=True)
+        # Affine Illumination Modulation: Predicts gamma scale and beta shift from inverted domain
+        self.mod_gamma = nn.Sequential(
+            nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
+            nn.Tanh()
         )
+        self.mod_beta = nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True)
 
-        # Luminance head: extracts spatial light modulation from unified bilateral features
+        # Luminance head (from inverted domain branch)
         self.luma_head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
@@ -97,7 +115,7 @@ class OmniLumaNet(nn.Module):
             nn.Conv2d(base_channels, 1, kernel_size=3, padding=1, bias=True)
         )
 
-        # Reflectance head: extracts chromatic texture from unified bilateral features
+        # Reflectance head (from affinely modulated direct branch)
         self.refl_head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
@@ -120,14 +138,18 @@ class OmniLumaNet(nn.Module):
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
 
-        # Unified bilateral fusion
-        fused = self.fusion(torch.cat([f_dir, f_inv], dim=1))
+        # 1. Inverted branch predicts affine illumination scale and shift
+        gamma = self.mod_gamma(f_inv)
+        beta = self.mod_beta(f_inv)
 
-        # Both Retinex factors now have access to complete scene context
-        delta_l = self.luma_head(fused)
-        delta_r = self.refl_head(fused)
+        # 2. Modulate direct branch features with dynamic scene illumination cues
+        f_dir_modulated = f_dir * (1.0 + gamma) + beta
 
-        # Multinex-style Unconstrained Enhancement Delta
+        # 3. Heads decode specialized physical factors
+        delta_l = self.luma_head(f_inv)
+        delta_r = self.refl_head(f_dir_modulated)
+
+        # 4. Unconstrained Retinex enhancement delta
         delta_i = delta_l * delta_r
 
         return torch.clamp(x + delta_i, 0.0, 1.0)
