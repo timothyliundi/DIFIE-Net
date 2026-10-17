@@ -27,10 +27,6 @@ class SEBlock(nn.Module):
 
 
 class MultiScaleDWConv(nn.Module):
-    """
-    Splits channels into local (d=1) and wide contextual (d=3) depthwise paths.
-    Wide receptive field across the 256x256 patch with lower parameter count than 7x7.
-    """
     def __init__(self, channels: int):
         super().__init__()
         c_half = channels // 2
@@ -83,11 +79,11 @@ class BilateralBlock(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet-v3 (~43.2K parameters):
-    - Dual dilated multi-scale bilateral trunk
-    - Dynamic affine illumination cross-modulation
-    - Instance-normalized reflectance trunk (eliminates exposure drift)
-    - Normalized Retinex Delta: X + Delta_L * Delta_R
+    OmniLumaNet-GammaInverse (~36.2K parameters):
+    - Dual dilated multi-scale bilateral trunk [RGB, Y] vs [1-RGB, 1-Y]
+    - Dynamic Image-Adaptive Gamma Base: I_base = X ** Gamma
+    - Affine Illumination Modulation from Inverted Domain
+    - Unconstrained Retinex Delta: I_base + (Delta_L * Delta_R)
     """
     def __init__(self, in_channels: int = 4, out_channels: int = 3, base_channels: int = 28, num_blocks: int = 3):
         super().__init__()
@@ -101,30 +97,34 @@ class OmniLumaNet(nn.Module):
             BilateralBlock(base_channels) for _ in range(num_blocks)
         ])
 
-        # Affine Illumination Modulation from Inverted Domain
+        # 1. Dynamic Gamma Predictor (maps fused bilateral context -> 3-channel gamma in [0.25, 0.90])
+        self.gamma_pool = nn.AdaptiveAvgPool2d(1)
+        self.gamma_mlp = nn.Sequential(
+            nn.Conv2d(base_channels * 2, base_channels // 2, kernel_size=1, bias=True),
+            nn.GELU(),
+            nn.Conv2d(base_channels // 2, out_channels, kernel_size=1, bias=True),
+            nn.Sigmoid()
+        )
+
+        # 2. Inverted-domain Affine Illumination Modulation
         self.mod_gamma = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
             nn.Tanh()
         )
         self.mod_beta = nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True)
 
-        # Feature normalizer: strips DC lighting offset before reflectance decoding
-        self.norm_refl = nn.InstanceNorm2d(base_channels, affine=False)
-
-        # Luminance Head (bounded smoothly to [0.0, 2.5] via Sigmoid)
+        # 3. Unconstrained Luminance Head
         self.luma_head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
             nn.LeakyReLU(0.1, inplace=True),
-            nn.Conv2d(base_channels, 1, kernel_size=3, padding=1, bias=True),
-            nn.Sigmoid()
+            nn.Conv2d(base_channels, 1, kernel_size=3, padding=1, bias=True)
         )
 
-        # High-Capacity Reflectance Head (Expanded for fine texture & color reconstruction)
+        # 4. Unconstrained Reflectance Head
         self.refl_head = nn.Sequential(
-            nn.Conv2d(base_channels, base_channels * 2, kernel_size=3, padding=1, bias=True),
-            SimpleGate(),
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
+            nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
             nn.LeakyReLU(0.1, inplace=True),
             nn.Conv2d(base_channels, out_channels, kernel_size=3, padding=1, bias=True)
         )
@@ -144,21 +144,23 @@ class OmniLumaNet(nn.Module):
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
 
-        # 1. Dynamic illumination modulation
-        gamma = self.mod_gamma(f_inv)
-        beta = self.mod_beta(f_inv)
-        f_dir_mod = f_dir * (1.0 + gamma) + beta
+        # Concatenate bilateral representations for scene-wide gamma prediction
+        f_fused = torch.cat([f_dir, f_inv], dim=1)
 
-        # 2. Normalize feature distribution to kill exposure drift
-        f_dir_norm = self.norm_refl(f_dir_mod)
+        # --- A. Dynamic Gamma Curve Base ---
+        gamma = 0.25 + 0.65 * self.gamma_mlp(self.gamma_pool(f_fused))
+        x_safe = torch.clamp(x, min=1e-4, max=1.0)
+        i_gamma = torch.pow(x_safe, gamma)
 
-        # 3. Predict bounded luminance modulation Delta_L in [0.0, 2.5]
-        delta_l = 2.5 * self.luma_head(f_inv)
+        # --- B. Inverted-Domain Affine Feature Modulation ---
+        mod_g = self.mod_gamma(f_inv)
+        mod_b = self.mod_beta(f_inv)
+        f_dir_mod = f_dir * (1.0 + mod_g) + mod_b
 
-        # 4. Predict fine high-frequency reflectance Delta_R
-        delta_r = self.refl_head(f_dir_norm)
-
-        # 5. Multinex Retinex Delta reconstruction
+        # --- C. Unconstrained Retinex Delta ---
+        delta_l = self.luma_head(f_inv)
+        delta_r = self.refl_head(f_dir_mod)
         delta_i = delta_l * delta_r
 
-        return torch.clamp(x + delta_i, 0.0, 1.0)
+        # --- Combined Output ---
+        return torch.clamp(i_gamma + delta_i, 0.0, 1.0)
