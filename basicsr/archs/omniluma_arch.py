@@ -57,7 +57,7 @@ class BilateralBlock(nn.Module):
         self.inv_se = SEBlock(channels)
         self.inv_proj2 = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
 
-        # Bilateral Cross-Domain Gate
+        # Cross-Domain Gate
         self.cross_gate = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
             nn.Conv2d(channels * 2, channels, kernel_size=1, bias=True),
@@ -79,17 +79,26 @@ class BilateralBlock(nn.Module):
 @ARCH_REGISTRY.register()
 class OmniLumaNet(nn.Module):
     """
-    OmniLumaNet-GammaInverse (~36.2K parameters):
-    - Dual dilated multi-scale bilateral trunk [RGB, Y] vs [1-RGB, 1-Y]
-    - Dynamic Image-Adaptive Gamma Base: I_base = X ** Gamma
-    - Affine Illumination Modulation from Inverted Domain
-    - Unconstrained Retinex Delta: I_base + (Delta_L * Delta_R)
+    OmniLumaNet-GED (Global Exposure Decoupled, ~38.4K parameters):
+    - Decoupled Global Exposure Predictor: I_global = X * G(X)
+    - Multi-Scale Bilateral Trunk (d=1, d=3)
+    - Zero-Centered High-Frequency Residual Delta: I_global + (Delta_L * Delta_R)
     """
     def __init__(self, in_channels: int = 4, out_channels: int = 3, base_channels: int = 28, num_blocks: int = 3):
         super().__init__()
         self.in_channels = in_channels
         self.base_channels = base_channels
 
+        # 1. Global DC Exposure Branch (Decoupled from local spatial convs)
+        self.global_pool = nn.AdaptiveAvgPool2d(1)
+        self.global_gain = nn.Sequential(
+            nn.Conv2d(in_channels, 16, kernel_size=1, bias=True),
+            nn.GELU(),
+            nn.Conv2d(16, out_channels, kernel_size=1, bias=True),
+            nn.LeakyReLU(0.1, inplace=True)
+        )
+
+        # 2. Local Spatial Detail Trunk
         self.stem_dir = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1, bias=True)
         self.stem_inv = nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1, bias=True)
 
@@ -97,23 +106,14 @@ class OmniLumaNet(nn.Module):
             BilateralBlock(base_channels) for _ in range(num_blocks)
         ])
 
-        # 1. Dynamic Gamma Predictor (maps fused bilateral context -> 3-channel gamma in [0.25, 0.90])
-        self.gamma_pool = nn.AdaptiveAvgPool2d(1)
-        self.gamma_mlp = nn.Sequential(
-            nn.Conv2d(base_channels * 2, base_channels // 2, kernel_size=1, bias=True),
-            nn.GELU(),
-            nn.Conv2d(base_channels // 2, out_channels, kernel_size=1, bias=True),
-            nn.Sigmoid()
-        )
-
-        # 2. Inverted-domain Affine Illumination Modulation
+        # Affine Illumination Modulation
         self.mod_gamma = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
             nn.Tanh()
         )
         self.mod_beta = nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True)
 
-        # 3. Unconstrained Luminance Head
+        # Local Spatial Luminance Head
         self.luma_head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
@@ -121,7 +121,7 @@ class OmniLumaNet(nn.Module):
             nn.Conv2d(base_channels, 1, kernel_size=3, padding=1, bias=True)
         )
 
-        # 4. Unconstrained Reflectance Head
+        # Local Spatial Reflectance Head
         self.refl_head = nn.Sequential(
             nn.Conv2d(base_channels, base_channels, kernel_size=3, padding=1, groups=base_channels, bias=True),
             nn.Conv2d(base_channels, base_channels, kernel_size=1, bias=True),
@@ -139,28 +139,25 @@ class OmniLumaNet(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         p_dir, p_inv = self.extract_priors(x)
-        f_dir, f_inv = self.stem_dir(p_dir), self.stem_inv(p_inv)
 
+        # 1. Compute Scene-Wide Global Exposure Baseline
+        # Global gain is bounded away from zero; maps dark scene to normal base exposure
+        gain = 1.0 + F.relu(self.global_gain(self.global_pool(p_dir)))
+        x_global = x * gain
+
+        # 2. Local Multi-Scale Bilateral Trunk
+        f_dir, f_inv = self.stem_dir(p_dir), self.stem_inv(p_inv)
         for block in self.blocks:
             f_dir, f_inv = block(f_dir, f_inv)
 
-        # Concatenate bilateral representations for scene-wide gamma prediction
-        f_fused = torch.cat([f_dir, f_inv], dim=1)
+        # 3. Dynamic Modulation for High-Frequency Spatial Heads
+        gamma = self.mod_gamma(f_inv)
+        beta = self.mod_beta(f_inv)
+        f_dir_mod = f_dir * (1.0 + gamma) + beta
 
-        # --- A. Dynamic Gamma Curve Base ---
-        gamma = 0.25 + 0.65 * self.gamma_mlp(self.gamma_pool(f_fused))
-        x_safe = torch.clamp(x, min=1e-4, max=1.0)
-        i_gamma = torch.pow(x_safe, gamma)
-
-        # --- B. Inverted-Domain Affine Feature Modulation ---
-        mod_g = self.mod_gamma(f_inv)
-        mod_b = self.mod_beta(f_inv)
-        f_dir_mod = f_dir * (1.0 + mod_g) + mod_b
-
-        # --- C. Unconstrained Retinex Delta ---
         delta_l = self.luma_head(f_inv)
         delta_r = self.refl_head(f_dir_mod)
-        delta_i = delta_l * delta_r
+        delta_local = delta_l * delta_r
 
-        # --- Combined Output ---
-        return torch.clamp(i_gamma + delta_i, 0.0, 1.0)
+        # 4. Final Output: Fixed Global Exposure Base + Local Detail Refinement
+        return torch.clamp(x_global + delta_local, 0.0, 1.0)
