@@ -61,6 +61,17 @@ class LLIEModel(SRModel):
             l_total += l_mean
             loss_dict['l_mean'] = l_mean
 
+        # 5. Perceptual (VGG) Loss — built by SRModel from `perceptual_opt`,
+        #    but must be applied here because this method overrides SRModel's.
+        if getattr(self, 'cri_perceptual', None):
+            l_percep, l_style = self.cri_perceptual(self.output, self.gt)
+            if l_percep is not None:
+                l_total += l_percep
+                loss_dict['l_percep'] = l_percep
+            if l_style is not None:
+                l_total += l_style
+                loss_dict['l_style'] = l_style
+
         l_total.backward()
         self.optimizer_g.step()
 
