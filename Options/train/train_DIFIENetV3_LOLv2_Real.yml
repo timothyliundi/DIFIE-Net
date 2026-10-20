@@ -80,8 +80,8 @@ train:
   #   criterion: l1
 
 val:
-  val_freq: !!float 2e3
-  save_img: false
+  val_freq: 2000
+  save_img: true
   metrics:
     psnr:
       type: calculate_psnr
@@ -94,7 +94,7 @@ val:
 
 logger:
   print_freq: 200
-  save_checkpoint_freq: !!float 5e3
+  save_checkpoint_freq: 2000
   use_tb_logger: true
 
 dist_params:
