@@ -1,4 +1,4 @@
-# DIFIE-Net v2 on LOLv2-Real — protocol matched to Multinex (150K iters, bs 8, 256 patches, no GT-mean)
+# DIFIE-Net v2 on LOLv2-Real - protocol matched to Multinex (150K iters, bs 8, 256 patches, no GT-mean)
 name: DIFIENetV2_c24_b4_150k_LOLv2_Real
 model_type: LLIEModel
 scale: 1
@@ -61,7 +61,7 @@ train:
     type: L1Loss
     loss_weight: 1.0
     reduction: mean
-  ssim_opt:              # was 0.5 — too strong for a PSNR target
+  ssim_opt:              # was 0.5 - too strong for a PSNR target
     type: SSIMLoss
     loss_weight: 0.2
   color_opt:
@@ -78,7 +78,7 @@ train:
   #   criterion: l1
 
 val:
-  val_freq: !!float 2e3
+  val_freq: 2000
   save_img: false
   metrics:
     psnr:
@@ -92,7 +92,7 @@ val:
 
 logger:
   print_freq: 200
-  save_checkpoint_freq: !!float 5e3
+  save_checkpoint_freq: 2000
   use_tb_logger: true
 
 dist_params:
