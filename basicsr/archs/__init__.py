@@ -5,13 +5,7 @@ from os import path as osp
 from basicsr.utils import get_root_logger, scandir
 from basicsr.utils.registry import ARCH_REGISTRY
 
-
-from .dbir_arch import DBIRNet
-from .difie_arch import DIFIENet
-from .dualpath_ycbcr_arch import DualPathYCbCrNet
-from .omniluma_arch import OmniLumaNet
-from .difie2_arch import DIFIENetV2
-__all__ = ['build_network', 'DBIRNet', 'DIFIENet', 'DualPathYCbCrNet', 'OmniLumaNet', 'DIFIENetV2']
+__all__ = ['build_network']
 
 # automatically scan and import arch modules for registry
 # scan all the files under the 'archs' folder and collect files ending with '_arch.py'
