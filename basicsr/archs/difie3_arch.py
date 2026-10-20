@@ -1,0 +1,248 @@
+"""
+DIFIE-Net v3 - Dual-Inversion Fusion Image Enhancement
+
+Changes vs v2 (v2: 29.7K params, 19.71 dB on LOLv2-Real, train L1 ~= val error -> UNDERFITTING):
+
+1. Inverted (illumination) branch runs at 1/inv_scale resolution.
+   Illumination is smooth, so it does not need full resolution. At 1/4 resolution,
+   the same dilated 3x3 convs see 4x farther (receptive field ~29 px -> ~120 px),
+   and that branch costs ~16x fewer FLOPs. dL is upsampled bilinearly at the end.
+   inv_scale=1 reproduces the v2 layout (use it as an ablation row).
+
+2. Simplified Channel Attention (NAFNet SCA) in every unit.
+   Multinex puts global pooling (MSEF) in every fusion block; v2 only had global
+   context once (the stats FiLM). SCA = x * Conv1x1(GAP(x)), c*c params per unit.
+
+3. Wider gated expansion in the units (pw1: c -> 2c is kept, plus a 1x1 FFN
+   with SimpleGate after SCA), i.e. NAFBlock-lite. More capacity per parameter.
+
+4. Global exposure gain on the output:
+       I_hat = I * g + dL (*) dR,   g = 1 + softplus-ish scalar per image & channel
+   predicted from the exposure statistics. Captures the global brightness /
+   white balance correction directly, leaving dL (*) dR for the local part.
+
+Params: c=22,B=4 -> 41,889 (default, < Multinex 44.6K) | c=20,B=4 -> 35,179 | c=24,B=3 -> 37,855
+"""
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+try:
+    from basicsr.utils.registry import ARCH_REGISTRY
+    _register = ARCH_REGISTRY.register()
+except Exception:
+    def _register(cls):
+        return cls
+
+
+# --------------------------------------------------------------------------- #
+#  Analytic priors (identical to v2, zero parameters)
+# --------------------------------------------------------------------------- #
+def _smooth_local_max(v, k):
+    p = k // 2
+    m = F.max_pool2d(v, k, stride=1, padding=p)
+    return F.avg_pool2d(m, k, stride=1, padding=p, count_include_pad=False)
+
+
+def _luma(x):
+    return 0.2126 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.0722 * x[:, 2:3]
+
+
+def direct_prior_stack(x, eps=1e-6):
+    r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
+    vmax = x.max(dim=1, keepdim=True)[0]
+    vmin = x.min(dim=1, keepdim=True)[0]
+    y = _luma(x)
+    cb = (-0.168736 * r - 0.331264 * g + 0.5 * b) + 0.5
+    cr = (0.5 * r - 0.418688 * g - 0.081312 * b) + 0.5
+    s = r + g + b + eps
+    sat = (vmax - vmin) / (vmax + eps)
+    return torch.cat([x, y, cb, cr, r / s, g / s, sat], dim=1)          # 9 ch
+
+
+def inverted_prior_stack(x, omega=0.95, k_small=3, k_large=15, t_min=0.05):
+    h = 1.0 - x
+    h_min = h.min(dim=1, keepdim=True)[0]
+    h_y = 1.0 - _luma(x)
+    vmax = 1.0 - h_min
+    t_s = (1.0 - omega) + omega * _smooth_local_max(vmax, k_small)
+    t_l = (1.0 - omega) + omega * _smooth_local_max(vmax, k_large)
+    e = torch.clamp(x / torch.clamp(t_l, min=t_min), 0.0, 1.0)
+    return torch.cat([h_min, h_y, t_s, t_l, e], dim=1)                  # 7 ch
+
+
+def exposure_stats(x, eps=1e-4):
+    y = _luma(x)
+    mean_y = y.mean(dim=(2, 3))
+    logmean_y = torch.exp(torch.log(y + eps).mean(dim=(2, 3)))
+    std_y = y.std(dim=(2, 3))
+    mean_rgb = x.mean(dim=(2, 3))
+    mean_vmax = x.max(dim=1, keepdim=True)[0].mean(dim=(2, 3))
+    dark_frac = (y < 0.02).float().mean(dim=(2, 3))
+    return torch.cat([mean_y, logmean_y, std_y, mean_rgb, mean_vmax, dark_frac], dim=1)  # [B, 8]
+
+
+# --------------------------------------------------------------------------- #
+#  Blocks
+# --------------------------------------------------------------------------- #
+class SimpleGate(nn.Module):
+    def forward(self, x):
+        a, b = x.chunk(2, dim=1)
+        return a * b
+
+
+class MultiScaleDW(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.h = c // 2
+        self.local = nn.Conv2d(self.h, self.h, 3, padding=1, groups=self.h)
+        self.wide = nn.Conv2d(c - self.h, c - self.h, 3, padding=3, dilation=3, groups=c - self.h)
+
+    def forward(self, x):
+        return torch.cat([self.local(x[:, :self.h]), self.wide(x[:, self.h:])], dim=1)
+
+
+class NAFUnitLite(nn.Module):
+    """x -> x + b1 * pw2( SCA( SG( pw1( DW(x) ) ) ) ) -> y + b2 * ffn2( SG( ffn1(y) ) )"""
+    def __init__(self, c, ffn_ratio=1):
+        super().__init__()
+        self.dw = MultiScaleDW(c)
+        self.pw1 = nn.Conv2d(c, 2 * c, 1)
+        self.sg = SimpleGate()
+        self.sca = nn.Conv2d(c, c, 1)                # applied to GAP(x): global channel attention
+        self.pw2 = nn.Conv2d(c, c, 1)
+        self.ffn1 = nn.Conv2d(c, 2 * c * ffn_ratio, 1)
+        self.ffn2 = nn.Conv2d(c * ffn_ratio, c, 1)
+        self.b1 = nn.Parameter(torch.zeros(1, c, 1, 1))
+        self.b2 = nn.Parameter(torch.zeros(1, c, 1, 1))
+
+    def forward(self, x):
+        t = self.sg(self.pw1(self.dw(x)))
+        t = t * self.sca(t.mean(dim=(2, 3), keepdim=True))
+        y = x + self.b1 * self.pw2(t)
+        return y + self.b2 * self.ffn2(self.sg(self.ffn1(y)))
+
+
+def _down(t, size):
+    return t if t.shape[-2:] == size else F.adaptive_avg_pool2d(t, size)
+
+
+def _up(t, size):
+    return t if t.shape[-2:] == size else F.interpolate(t, size=size, mode='bilinear', align_corners=False)
+
+
+class DualInversionBlock(nn.Module):
+    """Direct branch at full res, inverted branch at low res; cross-gate at low res."""
+    def __init__(self, c):
+        super().__init__()
+        self.dir_unit = NAFUnitLite(c)
+        self.inv_unit = NAFUnitLite(c)
+        self.cross = nn.Conv2d(2 * c, 2 * c, 1)
+
+    def forward(self, f_dir, f_inv):
+        f_dir = self.dir_unit(f_dir)
+        f_inv = self.inv_unit(f_inv)
+        lo, hi = f_inv.shape[-2:], f_dir.shape[-2:]
+        g = torch.sigmoid(self.cross(torch.cat([_down(f_dir, lo), f_inv], dim=1)))
+        g_dir, g_inv = g.chunk(2, dim=1)
+        return f_dir * (1.0 + _up(g_dir, hi)), f_inv * (1.0 + g_inv)
+
+
+class Head(nn.Module):
+    def __init__(self, c, out_c):
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.Conv2d(c, c, 3, padding=1, groups=c),
+            nn.Conv2d(c, c // 2, 1),
+            nn.LeakyReLU(0.1, inplace=True),
+            nn.Conv2d(c // 2, out_c, 1),
+        )
+
+    def forward(self, x):
+        return self.body(x)
+
+
+# --------------------------------------------------------------------------- #
+#  Network
+# --------------------------------------------------------------------------- #
+@_register
+class DIFIENetV3(nn.Module):
+    def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
+                 omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False):
+        super().__init__()
+        c = base_channels
+        self.inv_scale = inv_scale
+        self.omega, self.k_large = omega, k_large
+        self.use_global_gain = use_global_gain
+        self.clamp_in_train = clamp_in_train
+
+        self.stem_dir = nn.Sequential(nn.Conv2d(9, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
+        self.stem_inv = nn.Sequential(nn.Conv2d(7, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
+
+        # stats -> FiLM for both branches (4c) + global per-channel gain (3)
+        self.stats_mlp = nn.Sequential(nn.Linear(8, stats_hidden), nn.GELU(),
+                                       nn.Linear(stats_hidden, 4 * c + 3))
+        nn.init.zeros_(self.stats_mlp[-1].weight)
+        nn.init.zeros_(self.stats_mlp[-1].bias)
+
+        self.blocks = nn.ModuleList([DualInversionBlock(c) for _ in range(num_blocks)])
+        self.head_l = Head(c, 1)
+        self.head_r = Head(c, 3)
+
+    def forward(self, x):
+        H, W = x.shape[-2:]
+        s = self.inv_scale
+        lo = (max(1, -(-H // s)), max(1, -(-W // s)))   # ceil division
+
+        # priors computed at full res (dark channel needs it), then pooled for the inv branch
+        f_dir = self.stem_dir(direct_prior_stack(x))
+        s_inv = inverted_prior_stack(x, omega=self.omega, k_large=self.k_large)
+        f_inv = self.stem_inv(_down(s_inv, lo))
+
+        c = f_dir.shape[1]
+        st = self.stats_mlp(exposure_stats(x))
+        film = st[:, :4 * c, None, None]
+        g_d, b_d, g_i, b_i = film.chunk(4, dim=1)
+        f_dir = f_dir * (1.0 + g_d) + b_d
+        f_inv = f_inv * (1.0 + g_i) + b_i
+
+        for blk in self.blocks:
+            f_dir, f_inv = blk(f_dir, f_inv)
+
+        d_l = _up(self.head_l(f_inv), (H, W))      # smooth luminance delta
+        d_r = self.head_r(f_dir)                    # full-res colour delta
+
+        if self.use_global_gain:
+            # exp(0) = 1 at init -> identity; range is free but positive
+            gain = torch.exp(st[:, 4 * c:])[:, :, None, None]   # [B,3,1,1]
+            out = x * gain + d_l * d_r
+        else:
+            out = x + d_l * d_r
+
+        if self.training and not self.clamp_in_train:
+            return out
+        return torch.clamp(out, 0.0, 1.0)
+
+
+if __name__ == '__main__':
+    for cfg in [dict(), dict(inv_scale=1), dict(base_channels=20)]:
+        net = DIFIENetV3(**cfg)
+        n = sum(p.numel() for p in net.parameters())
+        print(f'{cfg or "default"}: params {n:,}')
+        net.eval()
+        with torch.no_grad():
+            for h, w in [(256, 256), (400, 600), (397, 601)]:
+                x = torch.rand(1, 3, h, w) * 0.15
+                y = net(x)
+                assert y.shape == x.shape, (y.shape, x.shape)
+        print('  shapes OK for 256x256, 400x600, 397x601')
+    net = DIFIENetV3().train()
+    y = net(torch.rand(2, 3, 128, 128) * 0.2)
+    y.mean().backward()
+    print('backward OK')
+    try:
+        from thop import profile
+        macs, _ = profile(DIFIENetV3().eval(), inputs=(torch.rand(1, 3, 256, 256),), verbose=False)
+        print(f'GMACs @256x256: {macs / 1e9:.3f}')
+    except ImportError:
+        pass
