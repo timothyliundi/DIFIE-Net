@@ -18,10 +18,10 @@ Changes vs v2 (v2: 29.7K params, 19.71 dB on LOLv2-Real, train L1 ~= val error -
 
 4. Global exposure gain on the output:
        I_hat = I * g + dL (*) dR,   g = 1 + softplus-ish scalar per image & channel
-   predicted from the exposure statistics. Captures the global brightness /
+   predicted from exposure statistics + pooled deep features (after the backbone). Captures the global brightness /
    white balance correction directly, leaving dL (*) dR for the local part.
 
-Params: c=22,B=4 -> 41,889 (default, < Multinex 44.6K) | c=20,B=4 -> 35,179 | c=24,B=3 -> 37,855
+Params: c=22,B=4 -> 42,737 (default, < Multinex 44.6K) | c=20,B=4 -> 35,963 | c=24,B=3 -> 38,767
 """
 import torch
 import torch.nn as nn
@@ -179,15 +179,26 @@ class DIFIENetV3(nn.Module):
         self.stem_dir = nn.Sequential(nn.Conv2d(9, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
         self.stem_inv = nn.Sequential(nn.Conv2d(7, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
 
-        # stats -> FiLM for both branches (4c) + global per-channel gain (3)
+        # stats -> FiLM for both branches (4c)
         self.stats_mlp = nn.Sequential(nn.Linear(8, stats_hidden), nn.GELU(),
-                                       nn.Linear(stats_hidden, 4 * c + 3))
+                                       nn.Linear(stats_hidden, 4 * c))
         nn.init.zeros_(self.stats_mlp[-1].weight)
         nn.init.zeros_(self.stats_mlp[-1].bias)
 
         self.blocks = nn.ModuleList([DualInversionBlock(c) for _ in range(num_blocks)])
         self.head_l = Head(c, 1)
         self.head_r = Head(c, 3)
+
+        # Global exposure gain predicted AFTER the backbone, from input statistics
+        # plus pooled deep features of both branches. v2's diagnosis showed input
+        # statistics alone cannot tell the target exposure (brightness regressed to
+        # the mean: train ratio median 0.985 but 27% of images off by >20%), so
+        # the gain needs scene content, not just how dark the input is.
+        if use_global_gain:
+            self.gain_mlp = nn.Sequential(nn.Linear(8 + 2 * c, stats_hidden), nn.GELU(),
+                                          nn.Linear(stats_hidden, 3))
+            nn.init.zeros_(self.gain_mlp[-1].weight)
+            nn.init.zeros_(self.gain_mlp[-1].bias)
 
     def forward(self, x):
         H, W = x.shape[-2:]
@@ -199,9 +210,8 @@ class DIFIENetV3(nn.Module):
         s_inv = inverted_prior_stack(x, omega=self.omega, k_large=self.k_large)
         f_inv = self.stem_inv(_down(s_inv, lo))
 
-        c = f_dir.shape[1]
-        st = self.stats_mlp(exposure_stats(x))
-        film = st[:, :4 * c, None, None]
+        stats = exposure_stats(x)
+        film = self.stats_mlp(stats)[:, :, None, None]
         g_d, b_d, g_i, b_i = film.chunk(4, dim=1)
         f_dir = f_dir * (1.0 + g_d) + b_d
         f_inv = f_inv * (1.0 + g_i) + b_i
@@ -214,7 +224,8 @@ class DIFIENetV3(nn.Module):
 
         if self.use_global_gain:
             # exp(0) = 1 at init -> identity; range is free but positive
-            gain = torch.exp(st[:, 4 * c:])[:, :, None, None]   # [B,3,1,1]
+            ctx = torch.cat([stats, f_dir.mean(dim=(2, 3)), f_inv.mean(dim=(2, 3))], dim=1)
+            gain = torch.exp(self.gain_mlp(ctx))[:, :, None, None]   # [B,3,1,1]
             out = x * gain + d_l * d_r
         else:
             out = x + d_l * d_r

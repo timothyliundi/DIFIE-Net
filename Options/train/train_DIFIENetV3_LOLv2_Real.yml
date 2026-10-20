@@ -30,7 +30,7 @@ datasets:
 
 network_g:
   type: DIFIENetV3
-  base_channels: 22      # 41.9K params (< Multinex 44.6K)
+  base_channels: 22      # 42.7K params (< Multinex 44.6K)
   num_blocks: 4
   inv_scale: 4           # 1 = ablation: inverted branch at full res
   use_global_gain: true  # false = ablation: no global exposure gain
