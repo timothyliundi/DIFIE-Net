@@ -17,9 +17,11 @@ datasets:
     use_hflip: true
     use_rot: true
     use_shuffle: true
-    num_worker_per_gpu: 4
+    num_worker_per_gpu: 6
+    dataset_enlarge_ratio: 20
+    prefetch_mode: cuda
+    pin_memory: true
     batch_size_per_gpu: 8
-    dataset_enlarge_ratio: 1
   val:
     name: LOLv2_Real_Test
     type: PairedImageDataset
