@@ -1,5 +1,5 @@
 # DIFIE-Net v3 on LOLv2-Real - protocol matched to Multinex (150K iters, bs 8, 256 patches, no GT-mean)
-name: DIFIENetV3_c22_b4_s4_150k_LOLv2_Real
+name: DIFIENetV3_c22_b4_s4_150k_LOLv2_Real_B
 model_type: LLIEModel
 scale: 1
 num_gpu: 1
