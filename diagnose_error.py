@@ -1,10 +1,13 @@
 """
 Where does the PSNR error come from?  Global brightness, global colour, or local detail?
 
-Usage (from the repo root):
-  python diagnose_error.py --arch DIFIENetV2 ^
-      --ckpt experiments/DIFIENetV2_c24_b4_150k_LOLv2_Real/models/net_g_latest.pth ^
-      --lq data/LOLv2/Real_captured/Test/Low --gt data/LOLv2/Real_captured/Test/Normal
+Usage (from the repo root) - RECOMMENDED: pass the training yml so the network is
+built with exactly the settings it was trained with (inv_scale, channels, ...):
+  python diagnose_error.py --yml options/train/train_DIFIENetV3_LOLv2_Syn_C.yml ^
+      --ckpt experiments/DIFIENetV3_c22_b4_s1_50k_LOLv2_Synthetic_C/models/net_g_latest.pth ^
+      --lq data/LOLv2/Synthetic/Test/Low --gt data/LOLv2/Synthetic/Test/Normal
+BasicSR also copies the yml into each experiment folder, so you can point --yml there.
+Without --yml, --arch and --opts are used (defaults may NOT match the trained model).
 
 Reports, averaged over the test set:
   psnr          : normal PSNR (same as BasicSR, uint8, RGB)
@@ -41,6 +44,7 @@ def read(p):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--yml', default='', help='training yml; network_g is read from it')
     ap.add_argument('--arch', default='DIFIENetV2')
     ap.add_argument('--ckpt', required=True)
     ap.add_argument('--lq', required=True)
@@ -49,11 +53,18 @@ def main():
     ap.add_argument('--opts', default='', help='extra arch kwargs, e.g. "base_channels=24,num_blocks=4"')
     a = ap.parse_args()
 
-    kw = {}
-    for kv in filter(None, a.opts.split(',')):
+    if a.yml:
+        import yaml
+        with open(a.yml, 'r', encoding='utf-8') as f:
+            kw = dict(yaml.safe_load(f)['network_g'])
+        arch = kw.pop('type')
+    else:
+        arch, kw = a.arch, {}
+    for kv in filter(None, a.opts.split(',')):   # --opts overrides yml values
         k, v = kv.split('=')
-        kw[k] = type(eval(v))(eval(v))
-    net = ARCH_REGISTRY.get(a.arch)(**kw)
+        kw[k.strip()] = eval(v)
+    print(f'network: {arch} {kw}')
+    net = ARCH_REGISTRY.get(arch)(**kw)
     sd = torch.load(a.ckpt, map_location='cpu')
     sd = sd.get(a.key, sd.get('params', sd))
     net.load_state_dict(sd, strict=True)
