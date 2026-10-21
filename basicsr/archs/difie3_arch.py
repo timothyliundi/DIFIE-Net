@@ -102,10 +102,31 @@ class MultiScaleDW(nn.Module):
         return torch.cat([self.local(x[:, :self.h]), self.wide(x[:, self.h:])], dim=1)
 
 
+def _box_mean(t, k):
+    """Local mean over a k x k window (integral image, O(HW)). The window is shifted
+    to stay inside the image, so every pixel averages exactly k*k values - the same
+    statistics a k x k training crop produces (TLC, Chu et al. ECCV 2022)."""
+    H, W = t.shape[-2:]
+    kh, kw = min(k, H), min(k, W)
+    if kh == H and kw == W:
+        return t.mean(dim=(2, 3), keepdim=True)
+    dt = t.dtype
+    s = F.pad(t.double(), (1, 0, 1, 0)).cumsum(2).cumsum(3)        # [B,C,H+1,W+1]
+    h0 = (torch.arange(H, device=t.device) - kh // 2).clamp(0, H - kh)
+    w0 = (torch.arange(W, device=t.device) - kw // 2).clamp(0, W - kw)
+    h1, w1 = h0 + kh, w0 + kw
+    a = s.index_select(2, h1).index_select(3, w1)
+    b = s.index_select(2, h0).index_select(3, w1)
+    c = s.index_select(2, h1).index_select(3, w0)
+    d = s.index_select(2, h0).index_select(3, w0)
+    return ((a - b - c + d) / (kh * kw)).to(dt)
+
+
 class NAFUnitLite(nn.Module):
     """x -> x + b1 * pw2( SCA( SG( pw1( DW(x) ) ) ) ) -> y + b2 * ffn2( SG( ffn1(y) ) )"""
     def __init__(self, c, ffn_ratio=1):
         super().__init__()
+        self.sca_window = None    # set at test time only (see DIFIENetV3.sca_window)
         self.dw = MultiScaleDW(c)
         self.pw1 = nn.Conv2d(c, 2 * c, 1)
         self.sg = SimpleGate()
@@ -118,7 +139,11 @@ class NAFUnitLite(nn.Module):
 
     def forward(self, x):
         t = self.sg(self.pw1(self.dw(x)))
-        t = t * self.sca(t.mean(dim=(2, 3), keepdim=True))
+        if self.training or self.sca_window is None:
+            m = t.mean(dim=(2, 3), keepdim=True)            # global (as trained on crops)
+        else:
+            m = _box_mean(t, self.sca_window)                 # local window = training crop size
+        t = t * self.sca(m)
         y = x + self.b1 * self.pw2(t)
         return y + self.b2 * self.ffn2(self.sg(self.ffn1(y)))
 
@@ -168,7 +193,12 @@ class Head(nn.Module):
 @_register
 class DIFIENetV3(nn.Module):
     def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
-                 omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False):
+                 omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
+                 sca_window=None):
+        # sca_window: TEST-TIME ONLY, no parameters. If set (e.g. 256 = training gt_size),
+        # SCA averages over a local window matching the training crop instead of the
+        # whole image, removing the crop-vs-full-image mismatch of global pooling.
+        # Same checkpoint works with or without it.
         super().__init__()
         c = base_channels
         self.inv_scale = inv_scale
@@ -186,6 +216,10 @@ class DIFIENetV3(nn.Module):
         nn.init.zeros_(self.stats_mlp[-1].bias)
 
         self.blocks = nn.ModuleList([DualInversionBlock(c) for _ in range(num_blocks)])
+        if sca_window:
+            for blk in self.blocks:
+                blk.dir_unit.sca_window = sca_window
+                blk.inv_unit.sca_window = max(1, sca_window // inv_scale)
         self.head_l = Head(c, 1)
         self.head_r = Head(c, 3)
 
