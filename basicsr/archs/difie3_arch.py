@@ -71,6 +71,16 @@ def inverted_prior_stack(x, omega=0.95, k_small=3, k_large=15, t_min=0.05):
     return torch.cat([h_min, h_y, t_s, t_l, e], dim=1)                  # 7 ch
 
 
+def extra_luma_priors(x, eps=1e-6):
+    """Two extra luminance descriptors from Multinex (Brateanu et al., arXiv:2604.10359,
+    Eq. 7-8): HSL lightness and the RGB L2 norm (scaled to [0, 1]). 2 ch, no parameters."""
+    vmax = x.max(dim=1, keepdim=True)[0]
+    vmin = x.min(dim=1, keepdim=True)[0]
+    light = 0.5 * (vmax + vmin)
+    l2 = torch.sqrt((x * x).sum(dim=1, keepdim=True) + eps) / (3.0 ** 0.5)
+    return torch.cat([light, l2], dim=1)
+
+
 def exposure_stats(x, eps=1e-4):
     y = _luma(x)
     mean_y = y.mean(dim=(2, 3))
@@ -194,7 +204,9 @@ class Head(nn.Module):
 class DIFIENetV3(nn.Module):
     def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
                  omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
-                 sca_window=None):
+                 sca_window=None, extra_priors=False):
+        # extra_priors: add Multinex's HSL-lightness and L2-norm luminance priors to the
+        # inverted (illumination) branch input: 7 -> 9 channels, +2*base_channels params.
         # sca_window: TEST-TIME ONLY, no parameters. If set (e.g. 256 = training gt_size),
         # SCA averages over a local window matching the training crop instead of the
         # whole image, removing the crop-vs-full-image mismatch of global pooling.
@@ -207,7 +219,9 @@ class DIFIENetV3(nn.Module):
         self.clamp_in_train = clamp_in_train
 
         self.stem_dir = nn.Sequential(nn.Conv2d(9, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
-        self.stem_inv = nn.Sequential(nn.Conv2d(7, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
+        self.extra_priors = extra_priors
+        k_inv = 9 if extra_priors else 7
+        self.stem_inv = nn.Sequential(nn.Conv2d(k_inv, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
 
         # stats -> FiLM for both branches (4c)
         self.stats_mlp = nn.Sequential(nn.Linear(8, stats_hidden), nn.GELU(),
@@ -242,6 +256,8 @@ class DIFIENetV3(nn.Module):
         # priors computed at full res (dark channel needs it), then pooled for the inv branch
         f_dir = self.stem_dir(direct_prior_stack(x))
         s_inv = inverted_prior_stack(x, omega=self.omega, k_large=self.k_large)
+        if self.extra_priors:
+            s_inv = torch.cat([s_inv, extra_luma_priors(x)], dim=1)
         f_inv = self.stem_inv(_down(s_inv, lo))
 
         stats = exposure_stats(x)
@@ -270,7 +286,7 @@ class DIFIENetV3(nn.Module):
 
 
 if __name__ == '__main__':
-    for cfg in [dict(), dict(inv_scale=1), dict(base_channels=20)]:
+    for cfg in [dict(), dict(inv_scale=1), dict(inv_scale=1, extra_priors=True)]:
         net = DIFIENetV3(**cfg)
         n = sum(p.numel() for p in net.parameters())
         print(f'{cfg or "default"}: params {n:,}')
