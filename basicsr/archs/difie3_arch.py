@@ -22,6 +22,7 @@ Changes vs v2 (v2: 29.7K params, 19.71 dB on LOLv2-Real, train L1 ~= val error -
    white balance correction directly, leaving dL (*) dR for the local part.
 
 Params: c=22,B=4 -> 42,737 (default, < Multinex 44.6K) | c=20,B=4 -> 35,963 | c=24,B=3 -> 38,767
+Options: extra_priors=True -> +44 (42,781) | hvi_priors=True -> +45 (42,782)
 """
 import torch
 import torch.nn as nn
@@ -69,6 +70,29 @@ def inverted_prior_stack(x, omega=0.95, k_small=3, k_large=15, t_min=0.05):
     t_l = (1.0 - omega) + omega * _smooth_local_max(vmax, k_large)
     e = torch.clamp(x / torch.clamp(t_l, min=t_min), 0.0, 1.0)
     return torch.cat([h_min, h_y, t_s, t_l, e], dim=1)                  # 7 ch
+
+
+def hvi_priors(x, k, eps=1e-8):
+    """H and V maps of the HVI colour space (Yan et al., "HVI: A New Color Space for
+    Low-light Image Enhancement", CVPR 2025; HVI-CIDNet code, HVIT transform).
+    I (= max RGB) is not returned: the inverted branch already has 1 - max RGB.
+        hue in [0,1) from HSV, S = (max - min) / max,
+        C_k = sin(pi/2 * max)^k   (k learnable, init 0.2, as in HVI-CIDNet)
+        H = C_k * S * cos(2 pi hue),  V = C_k * S * sin(2 pi hue)
+    C_k shrinks the colour plane for very dark pixels, where hue is mostly noise."""
+    r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
+    vmax = x.max(dim=1, keepdim=True)[0]
+    vmin = x.min(dim=1, keepdim=True)[0]
+    d = vmax - vmin + eps
+    h_r = torch.remainder((g - b) / d, 6.0)
+    h_g = 2.0 + (b - r) / d
+    h_b = 4.0 + (r - g) / d
+    hue = torch.where(r == vmax, h_r, torch.where(g == vmax, h_g, h_b))   # red > green > blue priority, as in HVIT
+    hue = torch.where(vmin == vmax, torch.zeros_like(hue), hue) / 6.0
+    sat = torch.where(vmax == 0, torch.zeros_like(vmax), (vmax - vmin) / (vmax + eps))
+    c_k = (torch.sin(vmax * 0.5 * torch.pi) + eps).pow(k)
+    ang = 2.0 * torch.pi * hue
+    return torch.cat([c_k * sat * torch.cos(ang), c_k * sat * torch.sin(ang)], dim=1)
 
 
 def extra_luma_priors(x, eps=1e-6):
@@ -204,7 +228,10 @@ class Head(nn.Module):
 class DIFIENetV3(nn.Module):
     def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
                  omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
-                 sca_window=None, extra_priors=False):
+                 sca_window=None, extra_priors=False, hvi_priors=False):
+        # hvi_priors: add the H and V maps of the HVI colour space (HVI-CIDNet) to the
+        # direct (colour) branch input: 9 -> 11 channels, +2*base_channels + 1 params
+        # (the +1 is the learnable density k, initialised to 0.2 as in HVI-CIDNet).
         # extra_priors: add Multinex's HSL-lightness and L2-norm luminance priors to the
         # inverted (illumination) branch input: 7 -> 9 channels, +2*base_channels params.
         # sca_window: TEST-TIME ONLY, no parameters. If set (e.g. 256 = training gt_size),
@@ -218,7 +245,11 @@ class DIFIENetV3(nn.Module):
         self.use_global_gain = use_global_gain
         self.clamp_in_train = clamp_in_train
 
-        self.stem_dir = nn.Sequential(nn.Conv2d(9, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
+        self.use_hvi = hvi_priors
+        if hvi_priors:
+            self.hvi_k = nn.Parameter(torch.full([1], 0.2))
+        k_dir = 11 if hvi_priors else 9
+        self.stem_dir = nn.Sequential(nn.Conv2d(k_dir, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
         self.extra_priors = extra_priors
         k_inv = 9 if extra_priors else 7
         self.stem_inv = nn.Sequential(nn.Conv2d(k_inv, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
@@ -254,7 +285,10 @@ class DIFIENetV3(nn.Module):
         lo = (max(1, -(-H // s)), max(1, -(-W // s)))   # ceil division
 
         # priors computed at full res (dark channel needs it), then pooled for the inv branch
-        f_dir = self.stem_dir(direct_prior_stack(x))
+        s_dir = direct_prior_stack(x)
+        if self.use_hvi:
+            s_dir = torch.cat([s_dir, hvi_priors(x, self.hvi_k)], dim=1)
+        f_dir = self.stem_dir(s_dir)
         s_inv = inverted_prior_stack(x, omega=self.omega, k_large=self.k_large)
         if self.extra_priors:
             s_inv = torch.cat([s_inv, extra_luma_priors(x)], dim=1)
@@ -286,7 +320,7 @@ class DIFIENetV3(nn.Module):
 
 
 if __name__ == '__main__':
-    for cfg in [dict(), dict(inv_scale=1), dict(inv_scale=1, extra_priors=True)]:
+    for cfg in [dict(), dict(inv_scale=1), dict(inv_scale=1, extra_priors=True), dict(inv_scale=1, hvi_priors=True)]:
         net = DIFIENetV3(**cfg)
         n = sum(p.numel() for p in net.parameters())
         print(f'{cfg or "default"}: params {n:,}')
