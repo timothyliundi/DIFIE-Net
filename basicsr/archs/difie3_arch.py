@@ -125,12 +125,87 @@ class SimpleGate(nn.Module):
         return a * b
 
 
+# --------------------------------------------------------------------------- #
+#  Structural re-parameterisation (RepVGG, Ding et al. CVPR 2021; linear
+#  over-parameterisation as in ExpandNets / ECBSR). Extra *linear* branches are
+#  used only during training; reparameterize() merges each block into one plain
+#  conv, so the deployed model has exactly the same parameters and FLOPs.
+#  No BatchNorm, so the merge is exact (up to float rounding).
+# --------------------------------------------------------------------------- #
+class RepDWConv(nn.Module):
+    """Training: dw3x3(dilated) + dw1x1 + alpha * identity. Deploy: one dw3x3."""
+    def __init__(self, c, dilation=1):
+        super().__init__()
+        self.c, self.dil = c, dilation
+        self.k3 = nn.Conv2d(c, c, 3, padding=dilation, dilation=dilation, groups=c)
+        self.k1 = nn.Conv2d(c, c, 1, groups=c)
+        self.alpha = nn.Parameter(torch.zeros(1, c, 1, 1))
+
+    def forward(self, x):
+        return self.k3(x) + self.k1(x) + self.alpha * x
+
+    @torch.no_grad()
+    def merged(self):
+        w = self.k3.weight.detach().clone()                         # [c, 1, 3, 3]
+        w[:, :, 1, 1] += self.k1.weight[:, :, 0, 0] + self.alpha.view(-1, 1)
+        conv = nn.Conv2d(self.c, self.c, 3, padding=self.dil, dilation=self.dil, groups=self.c)
+        conv = conv.to(device=w.device, dtype=w.dtype)
+        conv.weight.copy_(w)
+        conv.bias.copy_(self.k3.bias + self.k1.bias)
+        return conv
+
+
+class RepPWConv(nn.Module):
+    """Training: 1x1 + (1x1 expand -> 1x1 project) [+ alpha * identity]. Deploy: one 1x1."""
+    def __init__(self, cin, cout, expand=2):
+        super().__init__()
+        e = expand * max(cin, cout)
+        self.cin, self.cout = cin, cout
+        self.direct = nn.Conv2d(cin, cout, 1)
+        self.exp1 = nn.Conv2d(cin, e, 1)
+        self.exp2 = nn.Conv2d(e, cout, 1)
+        nn.init.zeros_(self.exp2.weight)       # expansion branch starts at zero
+        nn.init.zeros_(self.exp2.bias)
+        self.has_id = cin == cout
+        if self.has_id:
+            self.alpha = nn.Parameter(torch.zeros(1, cout, 1, 1))
+
+    def forward(self, x):
+        y = self.direct(x) + self.exp2(self.exp1(x))
+        if self.has_id:
+            y = y + self.alpha * x
+        return y
+
+    @torch.no_grad()
+    def merged(self):
+        w1 = self.exp1.weight.detach()[:, :, 0, 0]                  # [e, cin]
+        w2 = self.exp2.weight.detach()[:, :, 0, 0]                  # [cout, e]
+        w = self.direct.weight.detach()[:, :, 0, 0] + w2 @ w1       # [cout, cin]
+        b = self.direct.bias.detach() + w2 @ self.exp1.bias.detach() + self.exp2.bias.detach()
+        if self.has_id:
+            w = w + torch.diag(self.alpha.detach().view(-1))
+        conv = nn.Conv2d(self.cin, self.cout, 1).to(device=w.device, dtype=w.dtype)
+        conv.weight.copy_(w[:, :, None, None])
+        conv.bias.copy_(b)
+        return conv
+
+
+def _dw(c, dilation, rep):
+    if rep:
+        return RepDWConv(c, dilation)
+    return nn.Conv2d(c, c, 3, padding=dilation, dilation=dilation, groups=c)
+
+
+def _pw(cin, cout, rep):
+    return RepPWConv(cin, cout) if rep else nn.Conv2d(cin, cout, 1)
+
+
 class MultiScaleDW(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, rep=False):
         super().__init__()
         self.h = c // 2
-        self.local = nn.Conv2d(self.h, self.h, 3, padding=1, groups=self.h)
-        self.wide = nn.Conv2d(c - self.h, c - self.h, 3, padding=3, dilation=3, groups=c - self.h)
+        self.local = _dw(self.h, 1, rep)
+        self.wide = _dw(c - self.h, 3, rep)
 
     def forward(self, x):
         return torch.cat([self.local(x[:, :self.h]), self.wide(x[:, self.h:])], dim=1)
@@ -158,16 +233,16 @@ def _box_mean(t, k):
 
 class NAFUnitLite(nn.Module):
     """x -> x + b1 * pw2( SCA( SG( pw1( DW(x) ) ) ) ) -> y + b2 * ffn2( SG( ffn1(y) ) )"""
-    def __init__(self, c, ffn_ratio=1):
+    def __init__(self, c, ffn_ratio=1, rep=False):
         super().__init__()
         self.sca_window = None    # set at test time only (see DIFIENetV3.sca_window)
-        self.dw = MultiScaleDW(c)
-        self.pw1 = nn.Conv2d(c, 2 * c, 1)
+        self.dw = MultiScaleDW(c, rep)
+        self.pw1 = _pw(c, 2 * c, rep)
         self.sg = SimpleGate()
         self.sca = nn.Conv2d(c, c, 1)                # applied to GAP(x): global channel attention
-        self.pw2 = nn.Conv2d(c, c, 1)
-        self.ffn1 = nn.Conv2d(c, 2 * c * ffn_ratio, 1)
-        self.ffn2 = nn.Conv2d(c * ffn_ratio, c, 1)
+        self.pw2 = _pw(c, c, rep)
+        self.ffn1 = _pw(c, 2 * c * ffn_ratio, rep)
+        self.ffn2 = _pw(c * ffn_ratio, c, rep)
         self.b1 = nn.Parameter(torch.zeros(1, c, 1, 1))
         self.b2 = nn.Parameter(torch.zeros(1, c, 1, 1))
 
@@ -192,10 +267,10 @@ def _up(t, size):
 
 class DualInversionBlock(nn.Module):
     """Direct branch at full res, inverted branch at low res; cross-gate at low res."""
-    def __init__(self, c):
+    def __init__(self, c, rep=False):
         super().__init__()
-        self.dir_unit = NAFUnitLite(c)
-        self.inv_unit = NAFUnitLite(c)
+        self.dir_unit = NAFUnitLite(c, rep=rep)
+        self.inv_unit = NAFUnitLite(c, rep=rep)
         self.cross = nn.Conv2d(2 * c, 2 * c, 1)
 
     def forward(self, f_dir, f_inv):
@@ -228,7 +303,11 @@ class Head(nn.Module):
 class DIFIENetV3(nn.Module):
     def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
                  omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
-                 sca_window=None, extra_priors=False, hvi_priors=False):
+                 sca_window=None, extra_priors=False, hvi_priors=False, rep_branches=False):
+        # rep_branches: structural re-parameterisation of every depthwise and pointwise
+        # conv in the dual-inversion units (training-time branches only). Call
+        # reparameterize() after training (reparam_convert.py) to merge them; the merged
+        # model has exactly the parameters of rep_branches=False.
         # hvi_priors: add the H and V maps of the HVI colour space (HVI-CIDNet) to the
         # direct (colour) branch input: 9 -> 11 channels, +2*base_channels + 1 params
         # (the +1 is the learnable density k, initialised to 0.2 as in HVI-CIDNet).
@@ -260,7 +339,7 @@ class DIFIENetV3(nn.Module):
         nn.init.zeros_(self.stats_mlp[-1].weight)
         nn.init.zeros_(self.stats_mlp[-1].bias)
 
-        self.blocks = nn.ModuleList([DualInversionBlock(c) for _ in range(num_blocks)])
+        self.blocks = nn.ModuleList([DualInversionBlock(c, rep=rep_branches) for _ in range(num_blocks)])
         if sca_window:
             for blk in self.blocks:
                 blk.dir_unit.sca_window = sca_window
@@ -318,8 +397,40 @@ class DIFIENetV3(nn.Module):
             return out
         return torch.clamp(out, 0.0, 1.0)
 
+    @torch.no_grad()
+    def reparameterize(self):
+        """Merge all RepDWConv / RepPWConv branches into plain convs, in place.
+        Afterwards the state_dict matches a model built with rep_branches=False."""
+        targets = [(name, m) for name, m in self.named_modules() if isinstance(m, (RepDWConv, RepPWConv))]
+        for name, m in targets:
+            parent_name, _, attr = name.rpartition('.')
+            parent = self.get_submodule(parent_name) if parent_name else self
+            setattr(parent, attr, m.merged())
+        return self
+
 
 if __name__ == '__main__':
+    # re-parameterisation check: merged model must give the same output and the plain param count
+    torch.manual_seed(0)
+    rep = DIFIENetV3(inv_scale=1, rep_branches=True)
+    for n_, p_ in rep.named_parameters():                 # perturb so every branch is non-trivial
+        p_.data.add_(0.05 * torch.randn_like(p_))
+    rep.eval()
+    x = torch.rand(1, 3, 128, 192) * 0.2
+    with torch.no_grad():
+        y_rep = rep(x)
+        n_train = sum(p.numel() for p in rep.parameters())
+        rep.reparameterize()
+        y_dep = rep(x)
+    n_dep = sum(p.numel() for p in rep.parameters())
+    plain = DIFIENetV3(inv_scale=1)
+    plain.load_state_dict(rep.state_dict(), strict=True)
+    with torch.no_grad():
+        y_plain = plain.eval()(x)
+    print(f'rep_branches: training params {n_train:,} -> deployed {n_dep:,} '
+          f'(plain model {sum(p.numel() for p in plain.parameters()):,})')
+    print(f'  max |merged - branches| = {(y_rep - y_dep).abs().max().item():.2e}, '
+          f'max |plain - merged| = {(y_plain - y_dep).abs().max().item():.2e}')
     for cfg in [dict(), dict(inv_scale=1), dict(inv_scale=1, extra_priors=True), dict(inv_scale=1, hvi_priors=True)]:
         net = DIFIENetV3(**cfg)
         n = sum(p.numel() for p in net.parameters())
