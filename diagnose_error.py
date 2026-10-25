@@ -51,6 +51,7 @@ def main():
     ap.add_argument('--gt', required=True)
     ap.add_argument('--key', default='params_ema', help='params_ema or params')
     ap.add_argument('--opts', default='', help='extra arch kwargs, e.g. "base_channels=24,num_blocks=4"')
+    ap.add_argument('--tta', action='store_true', help='self-ensemble over 8 flips/rotations (8x slower)')
     a = ap.parse_args()
 
     if a.yml:
@@ -82,7 +83,21 @@ def main():
         g = read(gp)
         with torch.no_grad():
             t = torch.from_numpy(x.transpose(2, 0, 1)).unsqueeze(0).to(dev)
-            y = net(t).clamp(0, 1)[0].cpu().numpy().transpose(1, 2, 0)
+            if a.tta:
+                # self-ensemble: 4 rotations x 2 flips, each undone, outputs averaged
+                acc = 0
+                for k in range(4):
+                    for flip in (False, True):
+                        ti = torch.rot90(t, k, dims=(2, 3))
+                        if flip:
+                            ti = ti.flip(3)
+                        yi = net(ti).clamp(0, 1)
+                        if flip:
+                            yi = yi.flip(3)
+                        acc = acc + torch.rot90(yi, -k, dims=(2, 3))
+                y = (acc / 8.0)[0].cpu().numpy().transpose(1, 2, 0)
+            else:
+                y = net(t).clamp(0, 1)[0].cpu().numpy().transpose(1, 2, 0)
 
         p0 = psnr(y, g)
         k = g.mean() / max(y.mean(), 1e-6)
