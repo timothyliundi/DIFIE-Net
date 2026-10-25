@@ -22,7 +22,7 @@ Changes vs v2 (v2: 29.7K params, 19.71 dB on LOLv2-Real, train L1 ~= val error -
    white balance correction directly, leaving dL (*) dR for the local part.
 
 Params: c=22,B=4 -> 42,737 (default, < Multinex 44.6K) | c=20,B=4 -> 35,963 | c=24,B=3 -> 38,767
-Options: extra_priors=True -> +44 (42,781) | hvi_priors=True -> +45 (42,782)
+Options: extra_priors=True -> +44 (42,781) | hvi_priors=True -> +45 (42,782) | curve_iters=4 -> +153 (42,890)
 """
 import torch
 import torch.nn as nn
@@ -303,7 +303,14 @@ class Head(nn.Module):
 class DIFIENetV3(nn.Module):
     def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
                  omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
-                 sca_window=None, extra_priors=False, hvi_priors=False, rep_branches=False):
+                 sca_window=None, extra_priors=False, hvi_priors=False, rep_branches=False,
+                 curve_iters=0):
+        # curve_iters: if > 0 (needs use_global_gain), replace the linear gain x * g with a
+        # global light-enhancement curve applied curve_iters times per RGB channel
+        # (Zero-DCE, Guo et al. CVPR 2020; LiteIE, Bai et al. 2025):
+        #     y <- y + a_i * y * (1 - y),   a_i = tanh(.) in [-1, 1], one a_i per channel
+        # It lifts dark pixels much more than bright ones, keeps [0, 1] and is monotonic.
+        # a_i = 0 at init -> identity. Adds 51 * (curve_iters - 1) params (+153 for 4).
         # rep_branches: structural re-parameterisation of every depthwise and pointwise
         # conv in the dual-inversion units (training-time branches only). Call
         # reparameterize() after training (reparam_convert.py) to merge them; the merged
@@ -352,9 +359,11 @@ class DIFIENetV3(nn.Module):
         # statistics alone cannot tell the target exposure (brightness regressed to
         # the mean: train ratio median 0.985 but 27% of images off by >20%), so
         # the gain needs scene content, not just how dark the input is.
+        self.curve_iters = int(curve_iters) if use_global_gain else 0
         if use_global_gain:
+            n_out = 3 * self.curve_iters if self.curve_iters > 0 else 3
             self.gain_mlp = nn.Sequential(nn.Linear(8 + 2 * c, stats_hidden), nn.GELU(),
-                                          nn.Linear(stats_hidden, 3))
+                                          nn.Linear(stats_hidden, n_out))
             nn.init.zeros_(self.gain_mlp[-1].weight)
             nn.init.zeros_(self.gain_mlp[-1].bias)
 
@@ -388,8 +397,15 @@ class DIFIENetV3(nn.Module):
         if self.use_global_gain:
             # exp(0) = 1 at init -> identity; range is free but positive
             ctx = torch.cat([stats, f_dir.mean(dim=(2, 3)), f_inv.mean(dim=(2, 3))], dim=1)
-            gain = torch.exp(self.gain_mlp(ctx))[:, :, None, None]   # [B,3,1,1]
-            out = x * gain + d_l * d_r
+            if self.curve_iters > 0:
+                a = torch.tanh(self.gain_mlp(ctx)).view(-1, self.curve_iters, 3, 1, 1)
+                y = x
+                for i in range(self.curve_iters):
+                    y = y + a[:, i] * y * (1.0 - y)
+                out = y + d_l * d_r
+            else:
+                gain = torch.exp(self.gain_mlp(ctx))[:, :, None, None]   # [B,3,1,1]
+                out = x * gain + d_l * d_r
         else:
             out = x + d_l * d_r
 
@@ -431,7 +447,8 @@ if __name__ == '__main__':
           f'(plain model {sum(p.numel() for p in plain.parameters()):,})')
     print(f'  max |merged - branches| = {(y_rep - y_dep).abs().max().item():.2e}, '
           f'max |plain - merged| = {(y_plain - y_dep).abs().max().item():.2e}')
-    for cfg in [dict(), dict(inv_scale=1), dict(inv_scale=1, extra_priors=True), dict(inv_scale=1, hvi_priors=True)]:
+    for cfg in [dict(), dict(inv_scale=1), dict(inv_scale=1, extra_priors=True), dict(inv_scale=1, hvi_priors=True),
+                dict(inv_scale=1, curve_iters=4)]:
         net = DIFIENetV3(**cfg)
         n = sum(p.numel() for p in net.parameters())
         print(f'{cfg or "default"}: params {n:,}')
