@@ -120,8 +120,12 @@ def exposure_stats(x, eps=1e-4):
 #  Blocks
 # --------------------------------------------------------------------------- #
 class SimpleGate(nn.Module):
+    clip = None    # set by DIFIENetV3(act_clip=...); limits both factors so a * b stays finite
+
     def forward(self, x):
         a, b = x.chunk(2, dim=1)
+        if self.clip is not None:
+            a, b = a.clamp(-self.clip, self.clip), b.clamp(-self.clip, self.clip)
         return a * b
 
 
@@ -231,10 +235,27 @@ def _box_mean(t, k):
     return ((a - b - c + d) / (kh * kw)).to(dt)
 
 
+class LayerNorm2d(nn.Module):
+    """Per-pixel LayerNorm over channels (as in NAFNet, Chen et al. ECCV 2022). 2c params."""
+    def __init__(self, c, eps=1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(1, c, 1, 1))
+        self.bias = nn.Parameter(torch.zeros(1, c, 1, 1))
+        self.eps = eps
+
+    def forward(self, x):
+        mu = x.mean(dim=1, keepdim=True)
+        var = (x - mu).pow(2).mean(dim=1, keepdim=True)
+        return (x - mu) / torch.sqrt(var + self.eps) * self.weight + self.bias
+
+
 class NAFUnitLite(nn.Module):
     """x -> x + b1 * pw2( SCA( SG( pw1( DW(x) ) ) ) ) -> y + b2 * ffn2( SG( ffn1(y) ) )"""
-    def __init__(self, c, ffn_ratio=1, rep=False):
+    def __init__(self, c, ffn_ratio=1, rep=False, norm=False):
         super().__init__()
+        # norm=True: NAFNet-style LayerNorm before the spatial mixer and before the FFN
+        self.n1 = LayerNorm2d(c) if norm else nn.Identity()
+        self.n2 = LayerNorm2d(c) if norm else nn.Identity()
         self.sca_window = None    # set at test time only (see DIFIENetV3.sca_window)
         self.dw = MultiScaleDW(c, rep)
         self.pw1 = _pw(c, 2 * c, rep)
@@ -247,14 +268,14 @@ class NAFUnitLite(nn.Module):
         self.b2 = nn.Parameter(torch.zeros(1, c, 1, 1))
 
     def forward(self, x):
-        t = self.sg(self.pw1(self.dw(x)))
+        t = self.sg(self.pw1(self.dw(self.n1(x))))
         if self.training or self.sca_window is None:
             m = t.mean(dim=(2, 3), keepdim=True)            # global (as trained on crops)
         else:
             m = _box_mean(t, self.sca_window)                 # local window = training crop size
         t = t * self.sca(m)
         y = x + self.b1 * self.pw2(t)
-        return y + self.b2 * self.ffn2(self.sg(self.ffn1(y)))
+        return y + self.b2 * self.ffn2(self.sg(self.ffn1(self.n2(y))))
 
 
 def _down(t, size):
@@ -267,10 +288,10 @@ def _up(t, size):
 
 class DualInversionBlock(nn.Module):
     """Direct branch at full res, inverted branch at low res; cross-gate at low res."""
-    def __init__(self, c, rep=False):
+    def __init__(self, c, rep=False, norm=False):
         super().__init__()
-        self.dir_unit = NAFUnitLite(c, rep=rep)
-        self.inv_unit = NAFUnitLite(c, rep=rep)
+        self.dir_unit = NAFUnitLite(c, rep=rep, norm=norm)
+        self.inv_unit = NAFUnitLite(c, rep=rep, norm=norm)
         self.cross = nn.Conv2d(2 * c, 2 * c, 1)
 
     def forward(self, f_dir, f_inv):
@@ -304,7 +325,14 @@ class DIFIENetV3(nn.Module):
     def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
                  omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
                  sca_window=None, extra_priors=False, hvi_priors=False, rep_branches=False,
-                 curve_iters=0):
+                 curve_iters=0, act_clip=1e4, gain_clip=6.0, norm=False):
+        # norm: NAFNet-style LayerNorm in every unit (+2c params per norm, 16 norms with 4 blocks)
+        # act_clip / gain_clip: zero-parameter numerical safeguards (None = off).
+        # Block outputs are limited to +-act_clip and the gain logit to +-gain_clip
+        # (exp(6) = 403x). Normal activations are far inside both limits, so trained
+        # checkpoints behave identically; they only stop the SimpleGate products
+        # overflowing fp32 on extremely dark images (LOLv2-Real 00698/00699, seen when
+        # training without EMA at lr 3e-4 in the Multinex/Restormer pipeline).
         # curve_iters: if > 0 (needs use_global_gain), replace the linear gain x * g with a
         # global light-enhancement curve applied curve_iters times per RGB channel
         # (Zero-DCE, Guo et al. CVPR 2020; LiteIE, Bai et al. 2025):
@@ -330,6 +358,7 @@ class DIFIENetV3(nn.Module):
         self.omega, self.k_large = omega, k_large
         self.use_global_gain = use_global_gain
         self.clamp_in_train = clamp_in_train
+        self.act_clip, self.gain_clip = act_clip, gain_clip
 
         self.use_hvi = hvi_priors
         if hvi_priors:
@@ -346,7 +375,10 @@ class DIFIENetV3(nn.Module):
         nn.init.zeros_(self.stats_mlp[-1].weight)
         nn.init.zeros_(self.stats_mlp[-1].bias)
 
-        self.blocks = nn.ModuleList([DualInversionBlock(c, rep=rep_branches) for _ in range(num_blocks)])
+        self.blocks = nn.ModuleList([DualInversionBlock(c, rep=rep_branches, norm=norm) for _ in range(num_blocks)])
+        for m in self.blocks.modules():
+            if isinstance(m, SimpleGate):
+                m.clip = act_clip
         if sca_window:
             for blk in self.blocks:
                 blk.dir_unit.sca_window = sca_window
@@ -390,6 +422,9 @@ class DIFIENetV3(nn.Module):
 
         for blk in self.blocks:
             f_dir, f_inv = blk(f_dir, f_inv)
+            if self.act_clip is not None:
+                f_dir = f_dir.clamp(-self.act_clip, self.act_clip)
+                f_inv = f_inv.clamp(-self.act_clip, self.act_clip)
 
         d_l = _up(self.head_l(f_inv), (H, W))      # smooth luminance delta
         d_r = self.head_r(f_dir)                    # full-res colour delta
@@ -404,7 +439,10 @@ class DIFIENetV3(nn.Module):
                     y = y + a[:, i] * y * (1.0 - y)
                 out = y + d_l * d_r
             else:
-                gain = torch.exp(self.gain_mlp(ctx))[:, :, None, None]   # [B,3,1,1]
+                logit = self.gain_mlp(ctx)
+                if self.gain_clip is not None:
+                    logit = logit.clamp(-self.gain_clip, self.gain_clip)
+                gain = torch.exp(logit)[:, :, None, None]   # [B,3,1,1]
                 out = x * gain + d_l * d_r
         else:
             out = x + d_l * d_r
@@ -448,7 +486,8 @@ if __name__ == '__main__':
     print(f'  max |merged - branches| = {(y_rep - y_dep).abs().max().item():.2e}, '
           f'max |plain - merged| = {(y_plain - y_dep).abs().max().item():.2e}')
     for cfg in [dict(), dict(inv_scale=1), dict(inv_scale=1, extra_priors=True), dict(inv_scale=1, hvi_priors=True),
-                dict(inv_scale=1, curve_iters=4)]:
+                dict(inv_scale=1, curve_iters=4), dict(inv_scale=1, norm=True),
+                dict(inv_scale=1, norm=True, base_channels=19), dict(inv_scale=1, norm=True, base_channels=18)]:
         net = DIFIENetV3(**cfg)
         n = sum(p.numel() for p in net.parameters())
         print(f'{cfg or "default"}: params {n:,}')
