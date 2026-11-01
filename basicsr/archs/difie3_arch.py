@@ -235,8 +235,37 @@ def _box_mean(t, k):
     return ((a - b - c + d) / (kh * kw)).to(dt)
 
 
+class _LayerNormFunction(torch.autograd.Function):
+    """Channel LayerNorm with a hand-written backward (as in NAFNet). Works in the normal
+    NCHW layout and saves only y, var and weight, so training uses less memory than
+    autograd through the plain formula, without changing the memory layout."""
+    @staticmethod
+    @torch.amp.custom_fwd(device_type='cuda', cast_inputs=torch.float32)
+    def forward(ctx, x, weight, bias, eps):
+        ctx.eps = eps
+        mu = x.mean(1, keepdim=True)
+        var = (x - mu).pow(2).mean(1, keepdim=True)
+        y = (x - mu) / (var + eps).sqrt()
+        ctx.save_for_backward(y, var, weight)
+        return weight * y + bias
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type='cuda')
+    def backward(ctx, grad_output):
+        y, var, weight = ctx.saved_tensors
+        g = grad_output * weight
+        mean_g = g.mean(dim=1, keepdim=True)
+        mean_gy = (g * y).mean(dim=1, keepdim=True)
+        gx = (g - y * mean_gy - mean_g) / (var + ctx.eps).sqrt()
+        gw = (grad_output * y).sum(dim=(0, 2, 3), keepdim=True)
+        gb = grad_output.sum(dim=(0, 2, 3), keepdim=True)
+        return gx, gw, gb, None
+
+
 class LayerNorm2d(nn.Module):
-    """Per-pixel LayerNorm over channels (as in NAFNet, Chen et al. ECCV 2022). 2c params."""
+    """Per-pixel LayerNorm over channels (as in NAFNet, Chen et al. ECCV 2022). 2c params.
+    Training: custom memory-saving backward. Inference / export: the plain formula.
+    Both compute (x - mean_c) / sqrt(var_c + eps) * w + b, so checkpoints are unaffected."""
     def __init__(self, c, eps=1e-6):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(1, c, 1, 1))
@@ -244,12 +273,11 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        # Same maths as (x - mean_c) / sqrt(var_c + eps) * w + b, but through PyTorch's
-        # fused layer_norm kernel (channels moved last): less memory and faster backward.
-        # Parameters keep their [1, c, 1, 1] shape, so older checkpoints load unchanged.
-        c = x.shape[1]
-        y = F.layer_norm(x.permute(0, 2, 3, 1), (c,), self.weight.view(c), self.bias.view(c), self.eps)
-        return y.permute(0, 3, 1, 2)
+        if torch.is_grad_enabled() and not torch.jit.is_tracing():
+            return _LayerNormFunction.apply(x, self.weight, self.bias, self.eps)
+        mu = x.mean(dim=1, keepdim=True)
+        var = (x - mu).pow(2).mean(dim=1, keepdim=True)
+        return (x - mu) / torch.sqrt(var + self.eps) * self.weight + self.bias
 
 
 class NAFUnitLite(nn.Module):
@@ -505,6 +533,27 @@ if __name__ == '__main__':
     y = net(torch.rand(2, 3, 128, 128) * 0.2)
     y.mean().backward()
     print('backward OK')
+    # LayerNorm: custom backward must match autograd through the plain formula
+    ln = LayerNorm2d(5).double()
+    with torch.no_grad():
+        ln.weight.uniform_(0.5, 1.5)
+        ln.bias.uniform_(-0.5, 0.5)
+    xa = torch.randn(2, 5, 7, 9, dtype=torch.double, requires_grad=True)
+    xb = xa.detach().clone().requires_grad_(True)
+    gout = torch.randn(2, 5, 7, 9, dtype=torch.double)
+    ya = ln(xa)                                            # custom function
+    ya.backward(gout)
+    ga, gwa, gba = xa.grad, ln.weight.grad.clone(), ln.bias.grad.clone()
+    ln.weight.grad = None
+    ln.bias.grad = None
+    mu = xb.mean(1, keepdim=True)
+    var = (xb - mu).pow(2).mean(1, keepdim=True)
+    yb = (xb - mu) / torch.sqrt(var + ln.eps) * ln.weight + ln.bias   # plain formula
+    yb.backward(gout)
+    err = max((ya - yb).abs().max().item(), (ga - xb.grad).abs().max().item(),
+              (gwa - ln.weight.grad).abs().max().item(), (gba - ln.bias.grad).abs().max().item())
+    print(f'LayerNorm custom backward vs autograd: max difference {err:.1e} (should be < 1e-10)')
+    assert err < 1e-8
     try:
         from thop import profile
         macs, _ = profile(DIFIENetV3().eval(), inputs=(torch.rand(1, 3, 256, 256),), verbose=False)
