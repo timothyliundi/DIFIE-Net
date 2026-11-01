@@ -30,7 +30,13 @@ import torch.nn.functional as F
 
 try:
     from basicsr.utils.registry import ARCH_REGISTRY
-    _register = ARCH_REGISTRY.register()
+
+    def _register(cls):
+        # skip if already registered (happens when this file is run directly as a
+        # self-test, because importing basicsr has already imported it once)
+        if cls.__name__ not in ARCH_REGISTRY:
+            ARCH_REGISTRY.register()(cls)
+        return cls
 except Exception:
     def _register(cls):
         return cls
