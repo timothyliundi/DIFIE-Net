@@ -244,9 +244,12 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        mu = x.mean(dim=1, keepdim=True)
-        var = (x - mu).pow(2).mean(dim=1, keepdim=True)
-        return (x - mu) / torch.sqrt(var + self.eps) * self.weight + self.bias
+        # Same maths as (x - mean_c) / sqrt(var_c + eps) * w + b, but through PyTorch's
+        # fused layer_norm kernel (channels moved last): less memory and faster backward.
+        # Parameters keep their [1, c, 1, 1] shape, so older checkpoints load unchanged.
+        c = x.shape[1]
+        y = F.layer_norm(x.permute(0, 2, 3, 1), (c,), self.weight.view(c), self.bias.view(c), self.eps)
+        return y.permute(0, 3, 1, 2)
 
 
 class NAFUnitLite(nn.Module):
