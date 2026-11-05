@@ -362,7 +362,10 @@ class DIFIENetV3(nn.Module):
     def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
                  omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
                  sca_window=None, extra_priors=False, hvi_priors=False, rep_branches=False,
-                 curve_iters=0, act_clip=1e4, gain_clip=6.0, norm=False):
+                 curve_iters=0, act_clip=1e4, gain_clip=6.0, norm=False, prior_set='full'):
+        # prior_set: 'full' = 9 direct + 7 inverted maps (default, all earlier runs).
+        #   'minimal' = 3 direct (Y, Cb, Cr: a lossless linear re-coding of RGB) +
+        #   4 inverted (t at 15x15 and E = x / t, 3 ch): the prior-count ablation.
         # norm: NAFNet-style LayerNorm in every unit (+2c params per norm, 16 norms with 4 blocks)
         # act_clip / gain_clip: zero-parameter numerical safeguards (None = off).
         # Block outputs are limited to +-act_clip and the gain logit to +-gain_clip
@@ -400,10 +403,14 @@ class DIFIENetV3(nn.Module):
         self.use_hvi = hvi_priors
         if hvi_priors:
             self.hvi_k = nn.Parameter(torch.full([1], 0.2))
-        k_dir = 11 if hvi_priors else 9
+        assert prior_set in ('full', 'minimal'), prior_set
+        self.prior_set = prior_set
+        k_dir = 3 if prior_set == 'minimal' else 9
+        k_dir += 2 if hvi_priors else 0
         self.stem_dir = nn.Sequential(nn.Conv2d(k_dir, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
         self.extra_priors = extra_priors
-        k_inv = 9 if extra_priors else 7
+        k_inv = 4 if prior_set == 'minimal' else 7
+        k_inv += 2 if extra_priors else 0
         self.stem_inv = nn.Sequential(nn.Conv2d(k_inv, c, 1), nn.Conv2d(c, c, 3, padding=1, groups=c))
 
         # stats -> FiLM for both branches (4c)
@@ -443,10 +450,14 @@ class DIFIENetV3(nn.Module):
 
         # priors computed at full res (dark channel needs it), then pooled for the inv branch
         s_dir = direct_prior_stack(x)
+        if self.prior_set == 'minimal':
+            s_dir = s_dir[:, 3:6]                       # Y, Cb, Cr
         if self.use_hvi:
             s_dir = torch.cat([s_dir, hvi_priors(x, self.hvi_k)], dim=1)
         f_dir = self.stem_dir(s_dir)
         s_inv = inverted_prior_stack(x, omega=self.omega, k_large=self.k_large)
+        if self.prior_set == 'minimal':
+            s_inv = s_inv[:, 3:7]                       # t (15x15), E = x / t (RGB)
         if self.extra_priors:
             s_inv = torch.cat([s_inv, extra_luma_priors(x)], dim=1)
         f_inv = self.stem_inv(_down(s_inv, lo))
@@ -524,7 +535,8 @@ if __name__ == '__main__':
           f'max |plain - merged| = {(y_plain - y_dep).abs().max().item():.2e}')
     for cfg in [dict(), dict(inv_scale=1), dict(inv_scale=1, extra_priors=True), dict(inv_scale=1, hvi_priors=True),
                 dict(inv_scale=1, curve_iters=4), dict(inv_scale=1, norm=True),
-                dict(inv_scale=1, norm=True, base_channels=19), dict(inv_scale=1, norm=True, base_channels=18)]:
+                dict(inv_scale=1, norm=True, base_channels=19), dict(inv_scale=1, norm=True, base_channels=18),
+                dict(inv_scale=1, norm=True, base_channels=19, prior_set='minimal')]:
         net = DIFIENetV3(**cfg)
         n = sum(p.numel() for p in net.parameters())
         print(f'{cfg or "default"}: params {n:,}')
