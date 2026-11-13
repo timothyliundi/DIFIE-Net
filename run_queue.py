@@ -1,0 +1,80 @@
+"""
+Training queue: wait until a running training job has finished, then train the given ymls
+one after another (only one job on the GPU at a time).
+
+A BasicSR run is finished when it has written  experiments/<name>/models/net_g_latest.pth
+(saved once, at the very end of training). <name> is the `name:` field of that run's yml.
+
+Usage (from the repo root, in a SECOND terminal with the same conda env), one line:
+  python run_queue.py --wait-yml options/train/<currently_running>.yml
+                      options/train/<next_1>.yml options/train/<next_2>.yml ...
+
+Without --wait-yml the queue starts immediately. Each job runs as
+  python basicsr/train.py -opt <yml> --auto_resume
+If a job crashes (e.g. the Windows "CUDA error: unknown error"), it is resumed automatically,
+up to --retries times, before the queue moves on. Everything is also written to queue_log.txt.
+"""
+import argparse
+import datetime
+import os
+import subprocess
+import sys
+import time
+
+import yaml
+
+
+def exp_name(yml):
+    with open(yml, 'r', encoding='utf-8') as f:
+        return yaml.safe_load(f)['name']
+
+
+def finished(yml):
+    return os.path.isfile(os.path.join('experiments', exp_name(yml), 'models', 'net_g_latest.pth'))
+
+
+def log(msg):
+    line = f'[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}'
+    print(line, flush=True)
+    with open('queue_log.txt', 'a', encoding='utf-8') as f:
+        f.write(line + '\n')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('ymls', nargs='+', help='ymls to train, in order')
+    ap.add_argument('--wait-yml', default=None, help='yml of the run that is training now')
+    ap.add_argument('--poll', type=int, default=60, help='seconds between checks')
+    ap.add_argument('--retries', type=int, default=2, help='automatic resumes after a crash')
+    a = ap.parse_args()
+
+    for y in a.ymls + ([a.wait_yml] if a.wait_yml else []):
+        if not os.path.isfile(y):
+            sys.exit(f'yml not found: {y}')
+
+    if a.wait_yml:
+        log(f'waiting for "{exp_name(a.wait_yml)}" to finish (checking every {a.poll} s) ...')
+        while not finished(a.wait_yml):
+            time.sleep(a.poll)
+        log('current run finished')
+        time.sleep(30)                       # let the old process release the GPU
+
+    for y in a.ymls:
+        if finished(y):
+            log(f'skip {y}: already finished')
+            continue
+        for attempt in range(a.retries + 1):
+            log(f'start {y}' + (f' (resume attempt {attempt})' if attempt else ''))
+            code = subprocess.call([sys.executable, 'basicsr/train.py', '-opt', y, '--auto_resume'])
+            if code == 0 and finished(y):
+                log(f'done  {y}')
+                break
+            log(f'{y} stopped with exit code {code}')
+            time.sleep(60)
+        else:
+            log(f'giving up on {y} after {a.retries} resumes; moving on')
+    log('queue empty')
+
+
+if __name__ == '__main__':
+    main()
