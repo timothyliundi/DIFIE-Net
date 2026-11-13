@@ -111,6 +111,48 @@ def extra_luma_priors(x, eps=1e-6):
     return torch.cat([light, l2], dim=1)
 
 
+# Mean ground-truth brightness of each TRAINING set (RGB mean over all pixels, gt_mean_stats.py).
+# Use these as gamma targets; the test-set means (LOLv1 0.4506, LOLv2-Real 0.3688,
+# LOLv2-Synthetic 0.4815) must not be used, they would leak test statistics.
+GAMMA_TARGETS = {
+    'lolv1': 0.4551,
+    'lolv2_real': 0.4430,
+    'lolv2_syn': 0.4993,
+}
+
+
+def resolve_gamma_target(v):
+    """None, a number, or a dataset key from GAMMA_TARGETS ('lolv1', 'lolv2_real', 'lolv2_syn')."""
+    if v is None or isinstance(v, (int, float)):
+        return v
+    key = str(v).lower().replace('-', '_')
+    if key not in GAMMA_TARGETS:
+        raise ValueError(f'unknown gamma_target {v!r}; use a number or one of {sorted(GAMMA_TARGETS)}')
+    return GAMMA_TARGETS[key]
+
+
+def gamma_match(x, target, g_min=0.1, g_max=1.0, iters=20):
+    """Per-image gamma so that mean(x ** gamma) ~= target (RGB mean over all pixels).
+    Same search as the gamma-matching step in the modified Multinex_arch.py
+    (bisection on gamma in [0.1, 1]; gamma < 1 brightens, so images already brighter than
+    the target are left unchanged). Fixed iteration count, no data-dependent break.
+    target: float or tensor [B]. Gamma carries no gradient (it is a fixed pre-processing)."""
+    B = x.shape[0]
+    with torch.no_grad():
+        t = torch.as_tensor(target, dtype=x.dtype, device=x.device).reshape(-1).expand(B)
+        xc = x.clamp(min=1e-6)
+        lo = torch.full((B,), g_min, dtype=x.dtype, device=x.device)
+        hi = torch.full((B,), g_max, dtype=x.dtype, device=x.device)
+        for _ in range(iters):
+            mid = 0.5 * (lo + hi)
+            m = xc.pow(mid[:, None, None, None]).mean(dim=(1, 2, 3))
+            brighter = m > t
+            lo = torch.where(brighter, mid, lo)
+            hi = torch.where(brighter, hi, mid)
+        g = (0.5 * (lo + hi))[:, None, None, None]
+    return x.clamp(min=0.0).pow(g)
+
+
 def exposure_stats(x, eps=1e-4):
     y = _luma(x)
     mean_y = y.mean(dim=(2, 3))
@@ -362,7 +404,13 @@ class DIFIENetV3(nn.Module):
     def __init__(self, base_channels=22, num_blocks=4, inv_scale=4, stats_hidden=16,
                  omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
                  sca_window=None, extra_priors=False, hvi_priors=False, rep_branches=False,
-                 curve_iters=0, act_clip=1e4, gain_clip=6.0, norm=False, prior_set='full'):
+                 curve_iters=0, act_clip=1e4, gain_clip=6.0, norm=False, prior_set='full',
+                 gamma_target=None):
+        # gamma_target: if set (a number, or 'lolv1' / 'lolv2_real' / 'lolv2_syn' = the TRAINING-set
+        #   mean GT brightness from GAMMA_TARGETS), the input is first
+        #   gamma-corrected so its mean matches the target (gamma_match); everything after
+        #   (priors, output skip) works on the corrected image. forward(x, gt_mean=...) can
+        #   override the target per image (used in training with gamma_gt_in_train).
         # prior_set: 'full' = 9 direct + 7 inverted maps (default, all earlier runs).
         #   'minimal' = 3 direct (Y, Cb, Cr: a lossless linear re-coding of RGB) +
         #   4 inverted (t at 15x15 and E = x / t, 3 ch): the prior-count ablation.
@@ -399,6 +447,7 @@ class DIFIENetV3(nn.Module):
         self.use_global_gain = use_global_gain
         self.clamp_in_train = clamp_in_train
         self.act_clip, self.gain_clip = act_clip, gain_clip
+        self.gamma_target = resolve_gamma_target(gamma_target)
 
         self.use_hvi = hvi_priors
         if hvi_priors:
@@ -443,7 +492,9 @@ class DIFIENetV3(nn.Module):
             nn.init.zeros_(self.gain_mlp[-1].weight)
             nn.init.zeros_(self.gain_mlp[-1].bias)
 
-    def forward(self, x):
+    def forward(self, x, gt_mean=None):
+        if self.gamma_target is not None:
+            x = gamma_match(x, self.gamma_target if gt_mean is None else gt_mean)
         H, W = x.shape[-2:]
         s = self.inv_scale
         lo = (max(1, -(-H // s)), max(1, -(-W // s)))   # ceil division
@@ -572,6 +623,16 @@ if __name__ == '__main__':
               (gwa - ln.weight.grad).abs().max().item(), (gba - ln.bias.grad).abs().max().item())
     print(f'LayerNorm custom backward vs autograd: max difference {err:.1e} (should be < 1e-10)')
     assert err < 1e-8
+    # gamma matching: output mean must hit the target (images darker than the target)
+    xg = torch.rand(3, 3, 64, 96) * torch.tensor([0.05, 0.1, 0.2]).view(3, 1, 1, 1)
+    tg = [GAMMA_TARGETS['lolv1'], GAMMA_TARGETS['lolv2_real'], GAMMA_TARGETS['lolv2_syn']]
+    yg = gamma_match(xg, torch.tensor(tg))
+    print(f'gamma_match means (targets {tg}):', [round(v, 4) for v in yg.mean(dim=(1, 2, 3)).tolist()])
+    net = DIFIENetV3(inv_scale=1, norm=True, base_channels=19, gamma_target='lolv2_real').eval()
+    assert net.gamma_target == GAMMA_TARGETS['lolv2_real']
+    with torch.no_grad():
+        assert net(xg).shape == xg.shape
+    print('gamma_target model OK')
     try:
         from thop import profile
         macs, _ = profile(DIFIENetV3().eval(), inputs=(torch.rand(1, 3, 256, 256),), verbose=False)

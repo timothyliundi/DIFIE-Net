@@ -118,7 +118,14 @@ class LLIEModel(SRModel):
         l_total = 0
 
         with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
-            self.output = self.net_g(self.lq)
+            # gamma_gt_in_train: give the network each training image's own GT mean as the
+            # gamma target (as in the modified Multinex code); validation/test use the fixed
+            # gamma_target from network_g instead (use the TRAINING-set mean: 'lolv1' 0.4551,
+            # 'lolv2_real' 0.4430, 'lolv2_syn' 0.4993 - never the test-set mean).
+            if self.opt['train'].get('gamma_gt_in_train', False):
+                self.output = self.net_g(self.lq, gt_mean=self.gt.mean(dim=(1, 2, 3)))
+            else:
+                self.output = self.net_g(self.lq)
             # 5. Perceptual (VGG) Loss - built by SRModel from `perceptual_opt`,
             #    applied here because this method overrides SRModel's.
             if getattr(self, 'cri_perceptual', None):

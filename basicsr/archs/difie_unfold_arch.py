@@ -39,11 +39,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 try:
-    from basicsr.archs.difie3_arch import (DualInversionBlock, Head, SimpleGate, exposure_stats, _luma,
-                                           _smooth_local_max, direct_prior_stack, inverted_prior_stack)
+    from basicsr.archs.difie3_arch import (DualInversionBlock, Head, SimpleGate, exposure_stats, _luma, gamma_match,
+                                           resolve_gamma_target, _smooth_local_max, direct_prior_stack, inverted_prior_stack)
 except ImportError:                                    # standalone use / self-test next to difie3_arch.py
-    from difie3_arch import (DualInversionBlock, Head, SimpleGate, exposure_stats, _luma,
-                             _smooth_local_max, direct_prior_stack, inverted_prior_stack)
+    from difie3_arch import (DualInversionBlock, Head, SimpleGate, exposure_stats, _luma, gamma_match,
+                             resolve_gamma_target, _smooth_local_max, direct_prior_stack, inverted_prior_stack)
 
 try:
     from basicsr.utils.registry import ARCH_REGISTRY
@@ -80,13 +80,17 @@ def _zero_last(head):
 class DIFIEUnfold(nn.Module):
     def __init__(self, base_channels=19, num_stages=3, blocks_per_stage=2, norm=True,
                  progressive_priors=True, stats_hidden=16, omega=0.95, k_large=15,
-                 l_min=0.05, lam_init=0.1, mu_init=0.1, act_clip=1e4, gain_clip=6.0):
+                 l_min=0.05, lam_init=0.1, mu_init=0.1, act_clip=1e4, gain_clip=6.0,
+                 gamma_target=None):
+        # gamma_target: optional brightness matching of the input (see difie3_arch.gamma_match):
+        #   a number or 'lolv1' / 'lolv2_real' / 'lolv2_syn' (TRAINING-set GT means, GAMMA_TARGETS)
         super().__init__()
         c = base_channels
         self.K, self.c = num_stages, c
         self.progressive = progressive_priors
         self.omega, self.k_large, self.l_min = omega, k_large, l_min
         self.act_clip, self.gain_clip = act_clip, gain_clip
+        self.gamma_target = resolve_gamma_target(gamma_target)
 
         # per-stage data-step weights (positive through softplus)
         self.lam = nn.Parameter(torch.full([num_stages], _inv_softplus(lam_init)))
@@ -135,7 +139,9 @@ class DIFIEUnfold(nn.Module):
         return t if self.act_clip is None else t.clamp(-self.act_clip, self.act_clip)
 
     # ---------------------------------------------------------------- forward
-    def forward(self, x):
+    def forward(self, x, gt_mean=None):
+        if self.gamma_target is not None:
+            x = gamma_match(x, self.gamma_target if gt_mean is None else gt_mean)
         lam = F.softplus(self.lam)
         mu = F.softplus(self.mu)
         stats = exposure_stats(x)
@@ -205,3 +211,11 @@ if __name__ == '__main__':
     assert not bad, bad
     print('backward OK, gradients finite')
     print(f'learned data-step weights at init: lam={F.softplus(net.lam).tolist()}, mu={F.softplus(net.mu).tolist()}')
+    # gamma matching: dataset key resolves to the training-set mean; train-mode gt_mean override works
+    net = DIFIEUnfold(progressive_priors=False, gamma_target='lolv2_real')
+    print(f'gamma_target lolv2_real -> {net.gamma_target}')
+    y = net.train()(x, gt_mean=torch.tensor([0.40, 0.48]))
+    y.mean().backward()
+    with torch.no_grad():
+        assert net.eval()(x).shape == x.shape
+    print('gamma_target model OK (train with per-image gt_mean, eval with fixed target)')
