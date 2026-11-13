@@ -16,7 +16,9 @@ up to --retries times, before the queue moves on. Everything is also written to 
 """
 import argparse
 import datetime
+import glob
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,6 +35,27 @@ def finished(yml):
     return os.path.isfile(os.path.join('experiments', exp_name(yml), 'models', 'net_g_latest.pth'))
 
 
+def progress(yml):
+    """One status line from the newest training log of that run: iteration, ETA, last and best PSNR."""
+    logs = glob.glob(os.path.join('experiments', exp_name(yml), 'train_*.log'))
+    if not logs:
+        return 'no log file yet'
+    try:
+        with open(max(logs, key=os.path.getmtime), 'r', encoding='utf-8', errors='ignore') as f:
+            t = f.read()[-20000:]
+    except OSError:
+        return 'log not readable yet'
+    it = re.findall(r'iter:\s*([\d,]+), lr.*?eta: ([\d:]+)', t)
+    ps = re.findall(r'# psnr: (\S+)\s+Best: (\S+) @ (\d+) iter', t)
+    total = re.findall(r'iters: (\d+)', t)
+    msg = []
+    if it:
+        msg.append(f'iter {it[-1][0]}' + (f' / {int(total[-1]):,}' if total else '') + f' | eta {it[-1][1]}')
+    if ps:
+        msg.append(f'last PSNR {float(ps[-1][0]):.2f} | best {float(ps[-1][1]):.2f} @ {int(ps[-1][2]):,}')
+    return ' | '.join(msg) if msg else 'starting ...'
+
+
 def log(msg):
     line = f'[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}'
     print(line, flush=True)
@@ -44,7 +67,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('ymls', nargs='+', help='ymls to train, in order')
     ap.add_argument('--wait-yml', default=None, help='yml of the run that is training now')
-    ap.add_argument('--poll', type=int, default=60, help='seconds between checks')
+    ap.add_argument('--poll', type=int, default=30, help='seconds between checks / status lines')
     ap.add_argument('--retries', type=int, default=2, help='automatic resumes after a crash')
     a = ap.parse_args()
 
@@ -53,8 +76,9 @@ def main():
             sys.exit(f'yml not found: {y}')
 
     if a.wait_yml:
-        log(f'waiting for "{exp_name(a.wait_yml)}" to finish (checking every {a.poll} s) ...')
+        log(f'waiting for "{exp_name(a.wait_yml)}" to finish (status every {a.poll} s) ...')
         while not finished(a.wait_yml):
+            print(f'[{datetime.datetime.now():%H:%M:%S}] running: {progress(a.wait_yml)}', flush=True)
             time.sleep(a.poll)
         log('current run finished')
         time.sleep(30)                       # let the old process release the GPU
