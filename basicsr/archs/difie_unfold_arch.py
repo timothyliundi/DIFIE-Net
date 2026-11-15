@@ -81,7 +81,8 @@ class DIFIEUnfold(nn.Module):
     def __init__(self, base_channels=19, num_stages=3, blocks_per_stage=2, norm=True,
                  progressive_priors=True, stats_hidden=16, omega=0.95, k_large=15,
                  l_min=0.05, lam_init=0.1, mu_init=0.1, act_clip=1e4, gain_clip=6.0,
-                 gamma_target=None):
+                 gamma_target=None, gamma_learnable=False):
+        # gamma_learnable: trainable offset on gamma_target (see difie3_arch); use gamma_gt_in_train: false
         # gamma_target: optional brightness matching of the input (see difie3_arch.gamma_match):
         #   a number or 'lolv1' / 'lolv2_real' / 'lolv2_syn' (TRAINING-set GT means, GAMMA_TARGETS)
         super().__init__()
@@ -91,6 +92,11 @@ class DIFIEUnfold(nn.Module):
         self.omega, self.k_large, self.l_min = omega, k_large, l_min
         self.act_clip, self.gain_clip = act_clip, gain_clip
         self.gamma_target = resolve_gamma_target(gamma_target)
+        if gamma_learnable:
+            assert self.gamma_target is not None, 'gamma_learnable needs gamma_target'
+            self.gamma_delta = nn.Parameter(torch.zeros(1))
+        else:
+            self.gamma_delta = None
 
         # per-stage data-step weights (positive through softplus)
         self.lam = nn.Parameter(torch.full([num_stages], _inv_softplus(lam_init)))
@@ -139,9 +145,14 @@ class DIFIEUnfold(nn.Module):
         return t if self.act_clip is None else t.clamp(-self.act_clip, self.act_clip)
 
     # ---------------------------------------------------------------- forward
+    def current_gamma_target(self):
+        if self.gamma_delta is None:
+            return self.gamma_target
+        return (self.gamma_target + self.gamma_delta).clamp(0.05, 0.95)
+
     def forward(self, x, gt_mean=None):
         if self.gamma_target is not None:
-            x = gamma_match(x, self.gamma_target if gt_mean is None else gt_mean)
+            x = gamma_match(x, self.current_gamma_target() if gt_mean is None else gt_mean)
         lam = F.softplus(self.lam)
         mu = F.softplus(self.mu)
         stats = exposure_stats(x)

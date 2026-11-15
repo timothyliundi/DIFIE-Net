@@ -136,10 +136,13 @@ def gamma_match(x, target, g_min=0.1, g_max=1.0, iters=20):
     Same search as the gamma-matching step in the modified Multinex_arch.py
     (bisection on gamma in [0.1, 1]; gamma < 1 brightens, so images already brighter than
     the target are left unchanged). Fixed iteration count, no data-dependent break.
-    target: float or tensor [B]. Gamma carries no gradient (it is a fixed pre-processing)."""
+    target: float or tensor [B]. If target is a tensor that requires grad (gamma_learnable), gamma
+    gets the exact implicit-function gradient d(gamma)/d(target) = 1 / mean(x^gamma * ln x),
+    so the target can be trained; otherwise gamma is a fixed pre-processing without gradient."""
     B = x.shape[0]
+    t_in = torch.as_tensor(target, dtype=x.dtype, device=x.device).reshape(-1).expand(B)
     with torch.no_grad():
-        t = torch.as_tensor(target, dtype=x.dtype, device=x.device).reshape(-1).expand(B)
+        t = t_in.detach()
         xc = x.clamp(min=1e-6)
         lo = torch.full((B,), g_min, dtype=x.dtype, device=x.device)
         hi = torch.full((B,), g_max, dtype=x.dtype, device=x.device)
@@ -150,6 +153,13 @@ def gamma_match(x, target, g_min=0.1, g_max=1.0, iters=20):
             lo = torch.where(brighter, mid, lo)
             hi = torch.where(brighter, hi, mid)
         g = (0.5 * (lo + hi))[:, None, None, None]
+    if t_in.requires_grad:
+        with torch.no_grad():
+            xg = xc.pow(g)
+            dm_dg = (xg * torch.log(xc)).mean(dim=(1, 2, 3))[:, None, None, None]   # < 0
+            dm_dg = torch.where(dm_dg.abs() < 1e-6, torch.full_like(dm_dg, -1e-6), dm_dg)
+        # value stays g; gradient w.r.t. the target follows the implicit function theorem
+        g = g + (t_in - t_in.detach())[:, None, None, None] / dm_dg
     return x.clamp(min=0.0).pow(g)
 
 
@@ -405,7 +415,10 @@ class DIFIENetV3(nn.Module):
                  omega=0.95, k_large=15, use_global_gain=True, clamp_in_train=False,
                  sca_window=None, extra_priors=False, hvi_priors=False, rep_branches=False,
                  curve_iters=0, act_clip=1e4, gain_clip=6.0, norm=False, prior_set='full',
-                 gamma_target=None):
+                 gamma_target=None, gamma_learnable=False):
+        # gamma_learnable: the gamma target becomes gamma_target + a trainable offset (init 0),
+        #   learned from the TRAINING loss only. Use it with gamma_gt_in_train: false (otherwise the
+        #   target is never used in training and cannot learn). +1 parameter.
         # gamma_target: if set (a number, or 'lolv1' / 'lolv2_real' / 'lolv2_syn' = the TRAINING-set
         #   mean GT brightness from GAMMA_TARGETS), the input is first
         #   gamma-corrected so its mean matches the target (gamma_match); everything after
@@ -448,6 +461,11 @@ class DIFIENetV3(nn.Module):
         self.clamp_in_train = clamp_in_train
         self.act_clip, self.gain_clip = act_clip, gain_clip
         self.gamma_target = resolve_gamma_target(gamma_target)
+        if gamma_learnable:
+            assert self.gamma_target is not None, 'gamma_learnable needs gamma_target'
+            self.gamma_delta = nn.Parameter(torch.zeros(1))
+        else:
+            self.gamma_delta = None
 
         self.use_hvi = hvi_priors
         if hvi_priors:
@@ -492,9 +510,14 @@ class DIFIENetV3(nn.Module):
             nn.init.zeros_(self.gain_mlp[-1].weight)
             nn.init.zeros_(self.gain_mlp[-1].bias)
 
+    def current_gamma_target(self):
+        if self.gamma_delta is None:
+            return self.gamma_target
+        return (self.gamma_target + self.gamma_delta).clamp(0.05, 0.95)
+
     def forward(self, x, gt_mean=None):
         if self.gamma_target is not None:
-            x = gamma_match(x, self.gamma_target if gt_mean is None else gt_mean)
+            x = gamma_match(x, self.current_gamma_target() if gt_mean is None else gt_mean)
         H, W = x.shape[-2:]
         s = self.inv_scale
         lo = (max(1, -(-H // s)), max(1, -(-W // s)))   # ceil division
@@ -633,6 +656,17 @@ if __name__ == '__main__':
     with torch.no_grad():
         assert net(xg).shape == xg.shape
     print('gamma_target model OK')
+    # learnable target: gradient must reach gamma_delta and match a finite-difference estimate
+    net = DIFIENetV3(inv_scale=1, norm=True, base_channels=19, gamma_target='lolv2_real', gamma_learnable=True).double()
+    xl = (torch.rand(2, 3, 32, 48, dtype=torch.double) * 0.15)
+    f = lambda d: gamma_match(xl, torch.tensor([0.443 + d], dtype=torch.double)).sum()
+    tt = torch.tensor([0.443], dtype=torch.double, requires_grad=True)
+    gamma_match(xl, tt).sum().backward()
+    fd = (f(1e-4) - f(-1e-4)) / 2e-4
+    print(f'learnable gamma target: autograd {tt.grad.item():.4f} vs finite difference {fd.item():.4f}')
+    net.train()(xl.float().double()).mean().backward()
+    assert net.gamma_delta.grad is not None and torch.isfinite(net.gamma_delta.grad).all()
+    print(f'gamma_learnable OK: params {sum(p.numel() for p in net.parameters()):,} (+1), grad {net.gamma_delta.grad.item():.3e}')
     try:
         from thop import profile
         macs, _ = profile(DIFIENetV3().eval(), inputs=(torch.rand(1, 3, 256, 256),), verbose=False)
