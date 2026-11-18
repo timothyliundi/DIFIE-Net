@@ -2,7 +2,9 @@
 Multinex's HybridLoss (from the Multinex code's losses.py), registered for BasicSR 1.4.2.
 File name ends in _loss.py, so basicsr/losses/__init__.py imports it automatically.
 
-  loss = w_pixloss * MSE + w_perc * MSE(VGG19 features[:16]) + w_msssim * (1 - MS-SSIM)
+  loss = w_pixloss * PIX + w_perc * MSE(VGG19 features[:16]) + w_msssim * (1 - MS-SSIM)
+  PIX = MSE (pix_type 'mse', default = Multinex) or Charbonnier sqrt(d^2 + eps^2) (pix_type 'charbonnier',
+  eps 1e-3, as in LapSRN / Restormer); only the pixel term changes.
   MS-SSIM: pytorch_msssim.ms_ssim, data_range 1, win_size 5, scale weights [0.99, 0.009, 0.001]
   (so it is almost single-scale SSIM with a 5x5 window).
 
@@ -31,15 +33,21 @@ class _VGGFeatMSE(nn.Module):
 
 @LOSS_REGISTRY.register()
 class MultinexHybridLoss(nn.Module):
-    def __init__(self, w_pixloss=1.0, w_perc=0.01, w_msssim=0.2):
+    def __init__(self, w_pixloss=1.0, w_perc=0.01, w_msssim=0.2, pix_type='mse', charb_eps=1e-3):
         super().__init__()
+        assert pix_type in ('mse', 'charbonnier'), pix_type
         self.w_pix, self.w_perc, self.w_ms = w_pixloss, w_perc, w_msssim
+        self.pix_type, self.charb_eps = pix_type, charb_eps
         self.vgg = _VGGFeatMSE() if w_perc != 0 else None
 
     def forward(self, pred, target):
         loss = 0
         if self.w_pix != 0:
-            loss = loss + self.w_pix * F.mse_loss(pred, target)
+            if self.pix_type == 'mse':
+                pix = F.mse_loss(pred, target)
+            else:
+                pix = torch.sqrt((pred - target) ** 2 + self.charb_eps ** 2).mean()
+            loss = loss + self.w_pix * pix
         if self.vgg is not None:
             loss = loss + self.w_perc * self.vgg(target, pred)
         if self.w_ms != 0:
