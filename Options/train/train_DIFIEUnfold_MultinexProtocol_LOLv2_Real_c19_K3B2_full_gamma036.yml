@@ -1,4 +1,4 @@
-# DIFIE-Unfold c19 (3 x 2, full priors) + GAMMA MATCHING to a fixed target brightness (professor's strategy) - LOLv2-Real
+# DIFIE-Unfold c19 (3 x 2, full priors) + GAMMA MATCHING to a fixed target brightness (professor's value 0.36 = TEST-set GT mean: ORACLE run) - LOLv2-Real
 # Multinex training protocol (from Multinex_LOL-v2-real.yaml) reproduced in BasicSR 1.4.2:
 # MultinexHybridLoss (MSE + 0.01 VGG + 0.2 MS-SSIM), mixup, grad clip, no EMA, cyclic cosine LR,
 # validation every 500 iters, seed 100, fp32. Needs the updated llie_model.py, multinex_hybrid_loss.py
@@ -41,9 +41,8 @@ network_g:
   blocks_per_stage: 2    # dual-inversion blocks, reused by every stage
   norm: true
   progressive_priors: false
-  gamma_target: 0.36     # professor's LOLv2-Real value. Check with gt_mean_stats.py: if 0.36 is the
-                         # TEST-set GT mean, results must be reported as using test statistics;
-                         # for the main table use the TRAIN GT mean instead.
+  gamma_target: 0.36     # = LOLv2-Real TEST-set GT mean (0.3688, gt_mean_stats.py): ORACLE run, uses test statistics;
+                         # report it only as a labelled oracle / analysis result, not in the main table.
 
 path:
   pretrain_network_g: ~
