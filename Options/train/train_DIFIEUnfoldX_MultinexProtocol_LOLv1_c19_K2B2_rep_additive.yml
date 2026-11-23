@@ -1,0 +1,100 @@
+# DIFIE-Unfold-X K2, re-parameterised training, LOLv1 - additive output y = x*g + dL*dR (only change). Baseline: DIFIEUnfoldRep LOLv1 (best 22.16). Needs basicsr/archs/difie_unfold_x_arch.py.
+# Multinex training protocol (from Multinex_LOL-v2-real.yaml) reproduced in BasicSR 1.4.2:
+# MultinexHybridLoss (MSE + 0.01 VGG + 0.2 MS-SSIM), mixup, grad clip, no EMA, cyclic cosine LR,
+# validation every 500 iters, seed 100, fp32. Needs the updated llie_model.py, multinex_hybrid_loss.py
+# and: pip install pytorch-msssim
+name: DIFIEUnfoldX_c19_K2B2_rep_additive_MultinexProtocol_LOLv1
+model_type: LLIEModel
+scale: 1
+num_gpu: 1
+manual_seed: 100
+
+datasets:
+  train:
+    name: LOLv1_Train
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv1/Train/target
+    dataroot_lq: data/LOLv1/Train/input
+    io_backend:
+      type: disk
+    gt_size: 256
+    use_hflip: true
+    use_rot: true
+    use_shuffle: true
+    num_worker_per_gpu: 6
+    dataset_enlarge_ratio: 20
+    prefetch_mode: cuda
+    pin_memory: true
+    batch_size_per_gpu: 8
+  val:
+    name: LOLv1_Test
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv1/Test/target
+    dataroot_lq: data/LOLv1/Test/input
+    io_backend:
+      type: disk
+
+network_g:
+  type: DIFIEUnfoldX
+  base_channels: 19
+  num_stages: 2          # unfolding stages (shared weights)
+  blocks_per_stage: 2    # dual-inversion blocks, reused by every stage
+  norm: true
+  progressive_priors: false
+  rep: true               # re-parameterised training (merge with reparam_convert_x.py)
+  output_mode: additive   # instead of y = R*g
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0            # Multinex pipeline has no EMA
+  optim_g:
+    type: Adam
+    lr: !!float 2e-4
+    weight_decay: 0
+    betas: [0.9, 0.999]
+  scheduler:
+    type: CosineAnnealingRestartCyclicLR
+    periods: [46000, 104000]
+    restart_weights: [1, 1]
+    eta_mins: [0.0003, 0.000001]
+  total_iter: 150000
+  warmup_iter: -1
+
+  use_grad_clip: true
+  grad_clip_norm: 0.01    # Restormer-style default; check their model file if available
+  mixing_augs:
+    mixup: true
+    mixup_beta: 1.2
+    use_identity: true
+
+  pixel_opt:
+    type: MultinexHybridLoss
+    w_pixloss: 1.0
+    w_perc: 0.01
+    w_msssim: 0.2
+
+val:
+  val_freq: !!float 500
+  save_img: false
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: false
+    ssim:
+      type: calculate_ssim
+      crop_border: 0
+      test_y_channel: false
+
+logger:
+  print_freq: 500
+  save_checkpoint_freq: !!float 1000
+  use_tb_logger: true
+
+dist_params:
+  backend: nccl
+  port: 29500
