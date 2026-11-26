@@ -15,7 +15,7 @@ Usage (from the repo root, one line), e.g. a merged re-parameterised checkpoint:
       --ckpt experiments/DIFIEUnfoldRep_c19_K2B2_rep_MultinexProtocol_LOLv1/models/net_g_118000_deploy.pth
       --deploy --out results/K2rep_LOLv1
   --deploy : the checkpoint is a merged (deployed) file -> build the plain architecture
-             (DIFIEUnfoldRep -> DIFIEUnfold, DIFIEUnfoldX rep -> rep: false, DIFIENetV3 rep_branches -> false).
+             (DIFIEUnfoldRep -> DIFIEUnfold, any yml with rep: true -> rep: false, DIFIENetV3 rep_branches -> false).
   Without --deploy the architecture is built exactly as in the yml (normal checkpoints).
 Test folders are read from datasets: val: in the yml. Writes <out>/images/*.png and <out>/metrics.csv.
 """
@@ -41,7 +41,7 @@ def build_net(net_opt, deploy):
     if deploy:
         if arch == 'DIFIEUnfoldRep':
             arch = 'DIFIEUnfold'
-        if arch == 'DIFIEUnfoldX':
+        if 'rep' in kw:                      # DIFIEUnfoldX, DIFIEUnfoldLR, ...
             kw['rep'] = False
         if arch == 'DIFIENetV3':
             kw['rep_branches'] = False
