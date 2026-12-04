@@ -29,6 +29,13 @@ from basicsr.losses.multinex_hybrid_loss import MultinexHybridLoss
 from basicsr.utils.registry import LOSS_REGISTRY
 
 
+def _register(cls):
+    """Register once: running this file as a script imports basicsr.losses first, which already registered it."""
+    if cls.__name__ not in LOSS_REGISTRY:
+        LOSS_REGISTRY.register()(cls)
+    return cls
+
+
 def _hybrid_per_image(base, pred, target):
     """MultinexHybridLoss terms, one value per image ([B]); mean over the batch = base(pred, target)."""
     loss = 0
@@ -44,7 +51,7 @@ def _hybrid_per_image(base, pred, target):
     return loss
 
 
-@LOSS_REGISTRY.register()
+@_register
 class GTMeanHybridLoss(nn.Module):
     def __init__(self, w_pixloss=1.0, w_perc=0.01, w_msssim=0.2, sigma=0.1, eps=1e-4):
         super().__init__()
@@ -68,7 +75,7 @@ class GTMeanHybridLoss(nn.Module):
         return (w * l_raw + (1.0 - w) * l_al).mean()
 
 
-@LOSS_REGISTRY.register()
+@_register
 class PALHybridLoss(nn.Module):
     def __init__(self, w_pixloss=1.0, w_perc=0.01, w_msssim=0.2, alpha=0.6, eps=1e-3):
         super().__init__()

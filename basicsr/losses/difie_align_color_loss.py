@@ -20,6 +20,13 @@ from basicsr.losses.difie_align_loss import PALHybridLoss
 from basicsr.losses.multinex_hybrid_loss import MultinexHybridLoss
 from basicsr.utils.registry import LOSS_REGISTRY
 
+
+def _register(cls):
+    """Register once: running this file as a script imports basicsr.losses first, which already registered it."""
+    if cls.__name__ not in LOSS_REGISTRY:
+        LOSS_REGISTRY.register()(cls)
+    return cls
+
 _LUMA = (0.299, 0.587, 0.114)
 
 
@@ -28,7 +35,7 @@ def _luma_mean(img):
     return (img * w).sum(1).mean(dim=(1, 2))                                   # [B]
 
 
-@LOSS_REGISTRY.register()
+@_register
 class PALColorHybridLoss(nn.Module):
     def __init__(self, w_pixloss=1.0, w_perc=0.01, w_msssim=0.2, alpha=0.6, eps=1e-3, min_luma=1e-3):
         super().__init__()
