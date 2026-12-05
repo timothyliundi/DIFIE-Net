@@ -83,7 +83,7 @@ network_g:
   chroma_flags:
     yuv_uv: false              # U,V from BT.601 YUV (no Y)
     ycbcr_cbcr: true          # Cb,Cr from BT.601 YCbCr (no Y)
-    opponent: false            # O1=(R-G)/√2, O2=(R+G-2B)/√6
+    opponent: false            # O1=(R-G)/sqrt2, O2=(R+G-2B)/sqrt6
     chroma_rg: true           # r=R/(R+G+B), g=G/(R+G+B)
     hsv_s: true              # saturation S=1-min/max (set true if you want it)
 
