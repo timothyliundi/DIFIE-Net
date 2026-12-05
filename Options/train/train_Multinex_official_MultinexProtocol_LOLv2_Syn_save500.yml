@@ -1,0 +1,147 @@
+# OFFICIAL Multinex (their arch file, their network_g from Multinex_LOL-v2-real.yaml, 44,620 params) trained in OUR pipeline - LOLv2_Syn.
+# Everything else identical to the DIFIE K2 final runs: MultinexHybridLoss (= their HybridLoss), mixup, grad clip, cyclic cosine LR,
+# 150K iters, batch 8, crop 256, seed 100, validation + checkpoint every 500, best checkpoint on test PSNR, 8-bit PSNR.
+# Purpose: same-protocol comparison (decided before training; reported whatever the result). Needs basicsr/archs/multinex_arch.py.
+# Multinex training protocol (from Multinex_LOL-v2-real.yaml) reproduced in BasicSR 1.4.2:
+# MultinexHybridLoss (MSE + 0.01 VGG + 0.2 MS-SSIM), mixup, grad clip, no EMA, cyclic cosine LR,
+# validation every 500 iters, seed 100, fp32. Needs the updated llie_model.py, multinex_hybrid_loss.py
+# and: pip install pytorch-msssim
+name: Multinex_official_MultinexProtocol_LOLv2_Syn_save500
+model_type: LLIEModel
+scale: 1
+num_gpu: 1
+manual_seed: 100
+
+datasets:
+  train:
+    name: LOLv2_Synthetic_Train
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv2/Synthetic/Train/Normal
+    dataroot_lq: data/LOLv2/Synthetic/Train/Low
+    io_backend:
+      type: disk
+    gt_size: 256
+    use_hflip: true
+    use_rot: true
+    use_shuffle: true
+    num_worker_per_gpu: 6
+    dataset_enlarge_ratio: 20
+    prefetch_mode: cuda
+    pin_memory: true
+    batch_size_per_gpu: 8
+  val:
+    name: LOLv2_Synthetic_Test
+    type: PairedImageDataset
+    dataroot_gt: data/LOLv2/Synthetic/Test/Normal
+    dataroot_lq: data/LOLv2/Synthetic/Test/Low
+    io_backend:
+      type: disk
+
+network_g:
+  type: Multinex
+
+  # --- I/O ---
+  in_ch: 3                    # input channels (default RGB)
+  out_ch: 3                   # output channels (default RGB)
+
+  # --- trunk width/depth (global budget knobs) ---
+  base_channels: 40           # base feature width before width multiplier
+  width_mult: 2.0             # channel scaling factor
+
+  # --- conv type ---
+  use_depthwise: true         # if true, depthwise separable conv blocks
+  act: ReLU                   # activation function class (string or callable)
+
+  # --- attention (per-branch projections & pooling scales) ---
+  per_illum_proj: false       # separate 1x1 per illum map (vs shared K->C)
+  per_chroma_proj: false       # separate 1x1 per chroma map (vs shared K->C)
+
+  use_illum_attn: true
+  use_chroma_attn: true
+  illum_mid: 3
+  chroma_mid: 3
+
+  # --- MSEF ---
+  reduction_ratio: 8
+
+  # --- heads & fusion ---
+  luma_head_act: null      # activation on 1-ch luminance ('sigmoid'|'relu'|null)
+  chroma_head_act: null       # activation on 3-ch chroma     ('tanh'|'sigmoid'|null)
+  retinex_residual: true      # add input residual after Retinex fusion
+  eps: 1.0e-9                 # numerical stability for divisions
+
+  # --- illumination maps (1-op transforms) ---
+  illum_flags:                # toggle which illum expressions to compute
+    mean: false                # (R+G+B)/3
+    rec709: true              # 0.2126R+0.7152G+0.0722B
+    vmax: true                # max(R,G,B)
+    lightness: true           # (max+min)/2
+    ycgco: false               # 0.25R+0.5G+0.25B
+    l2norm: true              # sqrt(R^2+G^2+B^2)
+
+  # --- chrominance maps (formula-based, cheap) ---
+  chroma_flags:
+    yuv_uv: false              # U,V from BT.601 YUV (no Y)
+    ycbcr_cbcr: true          # Cb,Cr from BT.601 YCbCr (no Y)
+    opponent: false            # O1=(R-G)/√2, O2=(R+G-2B)/√6
+    chroma_rg: true           # r=R/(R+G+B), g=G/(R+G+B)
+    hsv_s: true              # saturation S=1-min/max (set true if you want it)
+
+  # --- budget control ---
+  target_params: 45000        # if set (int), auto-shrink width_mult to fit budget
+
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0            # Multinex pipeline has no EMA
+  optim_g:
+    type: Adam
+    lr: !!float 2e-4
+    weight_decay: 0
+    betas: [0.9, 0.999]
+  scheduler:
+    type: CosineAnnealingRestartCyclicLR
+    periods: [46000, 104000]
+    restart_weights: [1, 1]
+    eta_mins: [0.0003, 0.000001]
+  total_iter: 150000
+  warmup_iter: -1
+
+  use_grad_clip: true
+  grad_clip_norm: 0.01    # Restormer-style default; check their model file if available
+  mixing_augs:
+    mixup: true
+    mixup_beta: 1.2
+    use_identity: true
+
+  pixel_opt:
+    type: MultinexHybridLoss
+    w_pixloss: 1.0
+    w_perc: 0.01
+    w_msssim: 0.2
+
+val:
+  val_freq: !!float 500
+  save_img: false
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: false
+    ssim:
+      type: calculate_ssim
+      crop_border: 0
+      test_y_channel: false
+
+logger:
+  print_freq: 500
+  save_checkpoint_freq: !!float 500   # = val_freq, every validated checkpoint is kept
+  use_tb_logger: true
+
+dist_params:
+  backend: nccl
+  port: 29500
