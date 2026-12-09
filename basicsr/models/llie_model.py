@@ -142,6 +142,8 @@ class LLIEModel(SRModel):
         out = self.output.float()
 
         # 1. Pixel loss (MSE/L1/Charbonnier, or MultinexHybridLoss)
+        if self.cri_pix is not None and hasattr(self.cri_pix, 'set_iter'):
+            self.cri_pix.set_iter(current_iter)   # losses with a schedule (PALAnnealHybridLoss)
         if self.cri_pix:
             l_pix = self.cri_pix(out, self.gt)
             l_total += l_pix
