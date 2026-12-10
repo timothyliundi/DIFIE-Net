@@ -41,6 +41,7 @@ network_g:
   blocks_per_stage: 2    # dual-inversion blocks, reused by every stage
   norm: true
   progressive_priors: false
+  grad_checkpoint: true   # memory only: block activations recomputed in backward; identical outputs and gradients (c27 rep does not fit 16 GB otherwise)
 
 path:
   pretrain_network_g: ~
